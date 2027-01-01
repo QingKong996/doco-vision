@@ -213,7 +213,8 @@ def fit(train07, train12, model, workers, cache=None, cross_fit=False):
 
 
 def classify(image, boxes, model, scales):
-    data = np.vstack([describe(image, b, model, scales) for b in boxes])
+    unique, inverse = np.unique(boxes, axis=0, return_inverse=True)
+    data = np.vstack([describe(image, b, model, scales) for b in unique])[inverse]
     x = normalized(data-model["mean"])
     return (x @ model["weights"])/np.sqrt(np.maximum(model["rate"], .001))
 

@@ -46,6 +46,15 @@ class VerificationTests(unittest.TestCase):
         flip = (a[:, verification.MIRROR], b[:, verification.MIRROR], c[:, verification.COLOR], g)
         np.testing.assert_allclose(verification.project(data, m, True), verification.project(flip, m), atol=1e-6)
 
+    def test_shared_windows_are_encoded_once_in_input_order(self):
+        boxes = np.array([[2, 1, 3, 4], [1, 2, 4, 5], [2, 1, 3, 4]])
+        params = dict(mean=np.zeros(2), weights=np.eye(2), rate=np.ones(2))
+        with patch("verification.describe", side_effect=lambda frame, b, model, scales: b[:2]) as encode:
+            scores = verification.classify(None, boxes, params, (10,))
+        self.assertEqual(encode.call_count, 2)
+        np.testing.assert_array_equal(scores.argmax(1), [0, 1, 0])
+        np.testing.assert_array_equal(scores[0], scores[2])
+
     def test_ridge_uses_only_present_classes(self):
         x = np.eye(6, dtype=np.float32)
         y = np.array([0, 1, 0, 0, 1, 1])

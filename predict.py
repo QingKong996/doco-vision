@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from doco import load_model, predict_many
+from doco import detect, load_model, predict_many
 from fisher import read_image
 from voc import CLASSES
 
@@ -40,6 +40,14 @@ class Predictor:
         self.min_score = min_score
         self.limit = limit
 
+    def _filter(self, rows):
+        return [r for r in rows if r["score"] >= self.min_score][:self.limit]
+
+    def predict_image(self, image):
+        """Return detections on an OpenCV BGR frame in its original pixel coordinates."""
+        with threadpool_limits(limits=1, user_api="blas"):
+            return self._filter(detect(image, self.model))
+
     def batch(self, images, *, workers=1, preview_dir=None):
         if workers < 1:
             raise ValueError("workers must be positive")
@@ -54,7 +62,7 @@ class Predictor:
             if rows is None:
                 yield {"image": str(path), "error": "Cannot read image", "detections": []}
                 continue
-            detections = [r for r in rows if r["score"] >= self.min_score][:self.limit]
+            detections = self._filter(rows)
             result = {"image": str(path), "detections": detections}
             if preview_dir is not None:
                 target = preview_dir / f"{i:05d}_{path.stem}_doco.jpg"
@@ -64,7 +72,8 @@ class Predictor:
             yield result
 
     def __call__(self, path):
-        return next(self.batch([path]))
+        with threadpool_limits(limits=1, user_api="blas"):
+            return next(self.batch([path]))
 
 
 def main():

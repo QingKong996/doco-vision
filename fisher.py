@@ -22,6 +22,10 @@ class ImageError(ValueError):
 
 
 def read_image(path, *, ignore_orientation=True):
+    if isinstance(path, np.ndarray):
+        if path.ndim != 3 or path.shape[2] != 3 or not path.size or path.dtype != np.uint8:
+            raise ImageError("Expected a nonempty H x W x 3 uint8 BGR image")
+        return np.ascontiguousarray(path)
     flags = cv2.IMREAD_COLOR
     if ignore_orientation:
         flags |= cv2.IMREAD_IGNORE_ORIENTATION

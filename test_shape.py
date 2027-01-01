@@ -26,6 +26,10 @@ class ShapeTests(unittest.TestCase):
         labels = np.zeros(n, int)
         actual = shape.shift(even, odd, labels, model)
         np.testing.assert_allclose(actual, expected, atol=1.e-5)
+        self.assertEqual(model["curve_0_u"].dtype, np.float32)
+        active = model["curve_0_v"]
+        np.testing.assert_array_equal(shape.shift(even, odd, labels, model), actual)
+        self.assertIs(model["curve_0_v"], active)
         np.testing.assert_allclose(shape.shift(even, -odd, labels, model),
                                    actual * [-1, 1, 1, 1], atol=1.e-5)
 

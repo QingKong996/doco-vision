@@ -94,6 +94,9 @@ def shift(even, odd, labels, model):
         if prefix+"center" not in model:
             continue
         ids = np.flatnonzero(labels == label)
+        # Expand each active class once per worker instead of upcasting on every matrix product.
+        for key in (prefix+"u", prefix+"v"):
+            model[key] = model[key].astype(np.float32, copy=False)
         a, b = kernel(even[ids], odd[ids], model[prefix+"center"], model[prefix+"u"], model[prefix+"v"])
         w = model[prefix+"even"]
         delta[ids] += a @ w[:-1]+w[-1]

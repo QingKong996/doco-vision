@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from detector import detect
+from fisher import ImageError, read_image
 from predict import Predictor
 
 
@@ -43,6 +44,26 @@ class PredictionTests(unittest.TestCase):
                     self.assertFalse(cv2.imread(str(source)).any())
                 self.assertIn("error", detector(invalid))
                 load.assert_called_once()
+
+    def test_array_input_uses_the_same_threshold_without_file_io(self):
+        image = np.zeros((11, 13, 3), np.uint8)[:, ::-1]
+        image[5, 7] = [12, 80, 249]
+        original = image.copy()
+        rows = [{"class": "bird", "score": s, "box": [5, 2, 9, 10]} for s in (.8, .5, .23)]
+        with (patch("predict.load_model", return_value={"threshold": .5}),
+              patch("predict.detect", return_value=rows) as run,
+              patch("fisher.cv2.imread", side_effect=AssertionError)):
+            self.assertEqual(Predictor("run").predict_image(image), rows[:2])
+            bgr = read_image(run.call_args.args[0])
+        self.assertTrue(bgr.flags.c_contiguous)
+        np.testing.assert_array_equal(bgr, original)
+        np.testing.assert_array_equal(image, original)
+
+    def test_invalid_arrays_fail_before_feature_extraction(self):
+        for image in (np.zeros((0, 4, 3), np.uint8), np.zeros((20, 20), np.uint8),
+                      np.zeros((3, 4, 4), np.uint8), np.zeros((4, 4, 3), np.float32)):
+            with self.subTest(shape=image.shape, dtype=image.dtype), self.assertRaisesRegex(ImageError, "BGR"):
+                read_image(image)
 
     def test_invalid_parameters(self):
         with patch("predict.load_model", return_value={}):
