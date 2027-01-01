@@ -10,7 +10,7 @@ from sklearn.decomposition import PCA
 from sklearn.mixture import GaussianMixture
 from threadpoolctl import threadpool_limits
 
-from fisher import power_normalize, read_image, residuals, vocabulary
+from fisher import GRID, fisher_integral, pool_boxes, power_normalize, read_image, residuals, vocabulary
 from regions import gradient_map
 from voc import CLASSES, objects
 from workers import map_images
@@ -19,7 +19,7 @@ SCALES = (12, 17, 24, 34, 48, 67, 92)
 WEIGHTS = np.float32([4, 1, 1, .5, .5, .5, .5, .5, .5]) / 9
 
 
-def patches(image):
+def patches(image, *, dense=False):
     h, w = image.shape[:2]
     aspect = np.clip(w/h, .5, 2.)**.38
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
@@ -42,9 +42,12 @@ def patches(image):
         mean = core.mean(2)
         changes = (core - mean[:, :, None]).reshape(-1, 12)
         parts.append(np.hstack((np.sqrt(desc), 1.8*mean, 1.8*changes)))
-        x = np.arange(2, nx-1)*2 >= nx
-        y = np.arange(2, ny-1)*2 >= ny
-        bins.append((2*x + y[:, None]).ravel())
+        x, y = np.arange(2, nx-1), np.arange(2, ny-1)
+        if dense:
+            col, row = x*GRID//nx + 1, y*GRID//ny + 1
+            bins.append((row[:, None]*(GRID+1) + col).ravel())
+        else:
+            bins.append((2*(x*2 >= nx) + (y[:, None]*2 >= ny)).ravel())
     return np.vstack(parts), np.concatenate(bins)
 
 
@@ -134,6 +137,22 @@ def fit(paths, n07, workers):
     return {"scene_" + name: value for name, value in model.items()}, scores
 
 
-def predict(image, model):
-    params = {k[6:]: v for k, v in model.items() if k.startswith("scene_")}
-    return pyramid(image, params).ravel() @ params["weights"] + params["intercept"]
+def parameters(model):
+    return {k[6:]: v for k, v in model.items() if k.startswith("scene_")}
+
+
+def field(image, params):
+    local, bins = patches(image, dense=True)
+    return fisher_integral(local, params, bins, min_weight=.02)
+
+
+def predict(image, model, integral=None):
+    params = parameters(model)
+    if integral is None:
+        pooled = pyramid(image, params)
+    else:
+        windows = np.float32([[0, 0, 1, 1], [0, 0, 1, .5], [0, .5, 1, 1],
+                              [0, 0, .5, 1], [.5, 0, 1, 1], [0, 0, .5, .5],
+                              [0, .5, .5, 1], [.5, 0, 1, .5], [.5, .5, 1, 1]])
+        pooled = pool_boxes(integral, windows)
+    return pooled.ravel() @ params["weights"] + params["intercept"]

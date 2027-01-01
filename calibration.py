@@ -7,7 +7,9 @@ import numpy as np
 from sklearn.ensemble import ExtraTreesRegressor
 
 import context
+import contours
 import detector
+import multiscale
 import refine
 from fisher import read_image
 from regions import proposals
@@ -86,18 +88,31 @@ def competitors(boxes, labels, scores, ranks):
                             scores/np.maximum(1e-5, first), np.full_like(scores, scores.max())))
 
 
-def candidates(image, model, scene):
+def candidates(image, model, scene=None):
     h, w = image.shape[:2]
     wh = np.array([w, h])
     boxes = proposals(image)
+    rich = "dense_weights" in model
+    anchors = len(boxes)
+    if rich:
+        boxes = np.vstack((boxes, contours.proposals(image)))
     first, ctx, xy, hog = detector.score_regions(image, boxes, model)
     flipped = boxes.copy()
     flipped[:, [0, 2]] = w - boxes[:, [2, 0]]
     second, ctx2, _, _ = detector.score_regions(cv2.flip(image, 1), flipped, model)
     local, context_score = (first+second)*.5, (ctx+ctx2)*.5
+    if rich:
+        scene, dense, templates = multiscale.score(image, boxes, xy, model, scene)
+        base_local = local
+        local = .58*local + .42*dense
+    elif scene is None:
+        scene = context.predict(image, model)
     p, area, center, ratio, z, size = geometry(boxes, wh, model["prior"])
     scores = np.maximum(.001, local+.05) * p * area[:, None]**.075
-    labels, idx, ranks = shortlist(boxes, scores)
+    if rich:
+        labels, idx, ranks = multiscale.shortlist(boxes, scores, local, templates, area, center, z)
+    else:
+        labels, idx, ranks = shortlist(boxes, scores)
     if not len(labels):
         return np.empty((0, 4), dtype=int), labels, None
     top = scores[idx, labels]
@@ -148,6 +163,10 @@ def candidates(image, model, scene):
         both/(np.maximum(combined, 0).sum()+.01)))
     comparison = competitors(aligned, labels, base, ranks)
     features = np.hstack((evidence, position, edges(image, aligned), comparison, global_scores))
+    if rich:
+        maps = (base_local, dense, local, templates)
+        extra = multiscale.evidence(maps, idx, labels, area, scene, anchors)
+        features = np.hstack((features, extra))
     return aligned, labels, features.astype(np.float32)
 
 
@@ -202,14 +221,22 @@ def fit(paths, scene, model, workers):
     features, targets = zip(*(r for r in rows if r is not None))
     x, y = np.vstack(features), np.concatenate(targets)
     logging.info("Calibrating %d detections from %d held-out training images", len(x), len(paths))
-    forest = ExtraTreesRegressor(n_estimators=80, max_depth=20, min_samples_leaf=18,
-                                 max_features=.33, random_state=42, n_jobs=workers)
+    rich = "dense_weights" in model
+    forest = ExtraTreesRegressor(n_estimators=88 if rich else 80, max_depth=20,
+                                 min_samples_leaf=16 if rich else 18, max_features=.24 if rich else .33,
+                                 random_state=42, n_jobs=workers)
     return pack(forest.fit(x, y))
 
 
 def detect(path, model):
     image = read_image(path)
-    boxes, labels, x = candidates(image, model, context.predict(image, model))
+    h, w = image.shape[:2]
+    if "dense_weights" in model and max(h, w) > 500:
+        # Match VOC resolution before constructing the 27-channel integral image.
+        ratio = 500 / max(h, w)
+        shape = (max(1, round(w*ratio)), max(1, round(h*ratio)))
+        image = cv2.resize(image, shape, interpolation=cv2.INTER_AREA)
+    boxes, labels, x = candidates(image, model)
     if x is None:
         return []
     scores = predict_quality(x, model) + .001
@@ -224,5 +251,8 @@ def detect(path, model):
     covered = np.triu(iou(boxes[:, None], boxes)*different, k=1).max(0)
     scores *= 1 - .25*covered**2
     order = np.argsort(-scores, kind="stable")[:20]
+    if image.shape[:2] != (h, w):
+        sy, sx = h/image.shape[0], w/image.shape[1]
+        boxes = np.rint(boxes * [sx, sy, sx, sy]).astype(int)
     return [{"class": CLASSES[labels[i]], "box": boxes[i].tolist(), "score": float(scores[i])}
             for i in order]

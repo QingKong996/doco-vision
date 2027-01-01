@@ -17,6 +17,8 @@ from threadpoolctl import threadpool_limits
 import calibration
 import context
 import detector
+import multiscale
+import templates
 from fisher import ImageError, read_image
 from voc import CLASSES, iou, objects, subset
 from workers import map_images
@@ -139,6 +141,7 @@ def train_ranked(args, train07, train12):
     paths = train07 + train12
     if args.resume:
         key = sha256()
+        key.update(b"multiscale" if args.multiscale else b"ranked")
         for path in paths:
             key.update(str(path.resolve()).encode())
             key.update(str(path.stat().st_mtime_ns).encode())
@@ -161,11 +164,23 @@ def train_ranked(args, train07, train12):
         params, scores = context.fit(paths, len(train07), args.workers)
         return dict(params, held_scores=scores)
 
-    model = stage("regions", baseline)
-    held = {k[5:]: model.pop(k) for k in list(model) if k.startswith("held_")}
+    model, held = {}, {}
+
+    def merge(params):
+        for key, value in params.items():
+            if key.startswith("held_"):
+                held[key[5:]] = value
+            else:
+                model[key] = value
+
+    merge(stage("regions", baseline))
     extra = stage("context", spatial)
     scores = extra.pop("held_scores")
     model.update(extra)
+    if args.multiscale:
+        merge(stage("templates", lambda: templates.fit(train07, train12, args.workers)))
+        merge(stage("dense", lambda: multiscale.fit(train07, train12, extra, args.workers)))
+        held.update({k: v for k, v in extra.items() if k not in ("scene_weights", "scene_intercept")})
     rank = stage("rank", lambda: calibration.fit(train07, scores, held, args.workers))
     model.update(rank)
     model.update(mirror=True, threshold=.2)
@@ -217,12 +232,14 @@ def main():
     method.add_argument("--fisher", action="store_true")
     method.add_argument("--ranked", action="store_true",
                         help="Fit a Fisher detector with spatial context and a learned box ranking")
+    method.add_argument("--multiscale", action="store_true",
+                        help="Add contour proposals, scale-normalized templates and dense Fisher regions")
     method.add_argument("--image", type=Path, help="Run one image with the saved model")
     method.add_argument("--replay", type=Path, help="Reuse a run's fitted model and VOC07 val split")
     parser.add_argument("--mirror", action="store_true",
                         help="Average Fisher scores on original and horizontally flipped regions")
     parser.add_argument("--resume", action="store_true",
-                        help="Save and reuse completed --ranked fitting stages in this run directory")
+                        help="Reuse completed --ranked or --multiscale fitting stages in this run directory")
     parser.add_argument("--limit", type=int, default=20, help="Maximum detections for a single image")
     parser.add_argument("--min-score", type=float, help="Score cutoff for a single image")
     parser.add_argument("--root", default="data/VOCdevkit")
@@ -234,8 +251,10 @@ def main():
     args = parser.parse_args()
     if min(args.workers, args.train, args.val, args.limit) < 1:
         parser.error("workers, limit and sample counts must be positive")
+    if args.multiscale:
+        args.ranked = True
     if args.resume and not args.ranked:
-        parser.error("--resume requires --ranked")
+        parser.error("--resume requires --ranked or --multiscale")
     if args.ranked:
         args.fisher = True
     if args.full_dev:
@@ -274,6 +293,7 @@ def main():
         model["mirror"] = True
     stats["mirror"] = bool(model.get("mirror", False))
     stats["ranked"] = "quality" in model
+    stats["multiscale"] = "dense_weights" in model
     val = subset(args.root, 2007, "val", args.val)
     np.savez(args.run / "model.npz", **model)
     logging.info("Scoring %d VOC07 val images", len(val))

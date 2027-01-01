@@ -117,8 +117,8 @@ def residuals(local, model, bins, min_weight=0.):
     return keys[first], np.add.reduceat(values[order], first, axis=0)
 
 
-def fisher_integral(local, model):
-    keys, values = residuals(local, model, patch_bins())
+def fisher_integral(local, model, bins=None, min_weight=0.):
+    keys, values = residuals(local, model, patch_bins() if bins is None else bins, min_weight)
     field = np.zeros(((GRID+1)**2 * len(model["centers"]), values.shape[1]), np.float32)
     field[keys] = values
     field = field.reshape(GRID+1, GRID+1, -1)
