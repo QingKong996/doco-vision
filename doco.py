@@ -20,6 +20,7 @@ import detector
 import localization
 import multiscale
 import parts
+import rerank
 import templates
 import verification
 from checkpoints import checkpoint, fingerprint, load, save, score
@@ -97,6 +98,8 @@ def fit(paths, pool, baseline):
 
 
 def detect(path, model):
+    if "final_quality" in model:
+        return calibration.detect(path, model, rerank.locate)
     if "shift_quality" in model:
         return calibration.detect(path, model, localization.locate)
     if "quality" in model:
@@ -193,16 +196,25 @@ def train_ranked(args, train07, train12):
         merge(stage("adaptive", adaptive_regions))
         held.update({k: v for k, v in model.items()
                      if k.startswith("adaptive_") and k not in ("adaptive_weights", "adaptive_intercept")})
-    name, fit_rank = ("localize", localization.fit) if args.localized else ("rank", calibration.fit)
-    model.update(stage(name, lambda: fit_rank(train07, scores, held, args.workers, batches(name))))
+    suffix = "_cross" if args.rerank else ""
     if args.localized:
-        model.update(stage("alignment", lambda: alignment.fit(paths, args.workers, batches("alignment"))))
+        merge(stage("localize"+suffix, lambda: localization.fit(
+            train07, scores, held, args.workers, batches("localize"), args.rerank)))
+        merge(stage("alignment"+suffix, lambda: alignment.fit(
+            paths, args.workers, batches("alignment"), len(train07) if args.rerank else 0)))
+    else:
+        model.update(stage("rank", lambda: calibration.fit(train07, scores, held, args.workers, batches("rank"))))
     if args.verify:
         def crops():
             vocab = stage("crop_vocab", lambda: verification.vocabulary(train12, args.workers))
-            return verification.fit(train07, train12, vocab, args.workers, batches("crop"))
+            return verification.fit(train07, train12, vocab, args.workers, batches("crop"), args.rerank)
 
-        model.update(stage("verification", crops))
+        merge(stage("verification"+suffix, crops))
+    if args.rerank:
+        for key, value in model.items():
+            if key.startswith("crop_") and key not in ("crop_weights", "crop_mean", "crop_rate"):
+                held[key] = value
+        model.update(stage("final", lambda: rerank.fit(train07, scores, held, args.workers, batches("final"))))
     model.update(mirror=not (args.compact or args.fast), threshold=.3 if args.verify else .2)
     return model
 
@@ -261,6 +273,8 @@ def main():
                         help="Use scene, Fisher and template evidence for faster localized predictions")
     method.add_argument("--image", type=Path, help="Run one image with the saved model")
     method.add_argument("--replay", type=Path, help="Reuse a run's fitted model and VOC07 val split")
+    parser.add_argument("--rerank", action="store_true",
+                        help="Use crop verification and cross-fitted scores to keep one detection per object")
     parser.add_argument("--verify", action="store_true",
                         help="Fit and attach an independent object classifier to recheck the top detections")
     parser.add_argument("--mirror", action="store_true",
@@ -282,6 +296,10 @@ def main():
         parser.error("--fast uses reflection-invariant templates and does not support --mirror")
     if args.fast or args.compact or args.parts:
         args.localized = True
+    if args.rerank:
+        if not (args.parts or args.fast) or args.train < 2 and not args.full_dev:
+            parser.error("--rerank requires --fast or --parts and at least two VOC07 fitting images")
+        args.verify = True
     if args.verify and not args.localized:
         parser.error("--verify requires --localized, --compact, --parts or --fast")
     if args.localized:
@@ -337,6 +355,7 @@ def main():
     stats["parts"] = "part_weights" in model
     stats["fast"] = bool(model.get("fast", False))
     stats["verify"] = "crop_weights" in model
+    stats["rerank"] = "final_quality" in model
     save(args.run / "model.npz", model)
     logging.info("Scoring %d VOC07 val images", len(val))
     cache = None

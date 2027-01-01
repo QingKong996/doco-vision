@@ -165,23 +165,29 @@ def examples(path, model):
     return vectors, np.int32([c for _, c in items])
 
 
-def solve(x, labels, mean, workers):
+def solve(x, labels, mean, workers, partial=0):
     x -= mean
     x /= np.sqrt(np.einsum("ij,ij->i", x, x)[:, None]+1e-8)
     y = np.eye(len(CLASSES), dtype=np.float32)[labels]
-    rate = y.mean(0)
     with threadpool_limits(limits=min(18, workers), user_api="blas"):
         gram = ssyrk(1., x.T, trans=1, lower=True)
     gram.flat[::len(gram)+1] += .8
-    with threadpool_limits(limits=min(8, workers), user_api="blas"):
-        _, dual, error = sposv(gram, np.asfortranarray(y-rate), lower=True, overwrite_a=True)
+    def fit_rows(matrix, count):
+        rate = y[:count].mean(0)
+        _, dual, error = sposv(matrix, np.asfortranarray(y[:count]-rate), lower=True, overwrite_a=True)
         if error:
             raise np.linalg.LinAlgError(f"Crop classifier Cholesky factorization failed ({error})")
-        weights = x.T @ dual
-    return dict(mean=mean, rate=rate, weights=weights)
+        return dict(mean=mean, rate=rate, weights=x[:count].T @ dual)
+
+    with threadpool_limits(limits=min(8, workers), user_api="blas"):
+        extra = {}
+        if partial:
+            held = fit_rows(gram[:partial, :partial].copy(order="F"), partial)
+            extra.update({"held_" + k: v for k, v in held.items()})
+        return {**fit_rows(gram, len(labels)), **extra}
 
 
-def fit(train07, train12, model, workers, cache=None):
+def fit(train07, train12, model, workers, cache=None, cross_fit=False):
     paths = train12+train07
     n12 = sum(not d for p in train12 for _, _, d in objects(p))
     size = n12+sum(not d for p in train07 for _, _, d in objects(p))
@@ -199,8 +205,11 @@ def fit(train07, train12, model, workers, cache=None):
         if i % 1000 == 0:
             logging.info("Encoded %d crops from %d images", start, i)
     logging.info("Fitting the object classifier on %d crops", size)
-    result = solve(x, labels, x[:n12].mean(0), workers)
-    return {"crop_"+k: v for k, v in {**model, **result}.items()}
+    result = solve(x, labels, x[:n12].mean(0), workers, n12 if cross_fit else 0)
+    params = {"crop_"+k: v for k, v in model.items()}
+    for k, v in result.items():
+        params["held_crop_"+k[5:] if k.startswith("held_") else "crop_"+k] = v
+    return params
 
 
 def classify(image, boxes, model, scales):

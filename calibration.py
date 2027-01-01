@@ -251,6 +251,18 @@ def detect(path, model, locate=None):
         boxes, labels, scores = locate(image, model, tables)
         if not len(boxes):
             return []
+    if "final_quality" in model:
+        order = np.argsort(-scores, kind="stable")[:20]
+    else:
+        boxes, labels, scores, order = suppress(image, tables, boxes, labels, scores, model)
+    if image.shape[:2] != (h, w):
+        sy, sx = h/image.shape[0], w/image.shape[1]
+        boxes = np.rint(boxes * [sx, sy, sx, sy]).astype(int)
+    return [{"class": CLASSES[labels[i]], "box": boxes[i].tolist(), "score": float(scores[i])}
+            for i in order]
+
+
+def suppress(image, tables, boxes, labels, scores, model):
     idx = np.argsort(-scores, kind="stable")
     rects = boxes[idx].copy()
     rects[:, 2:] -= rects[:, :2]
@@ -268,8 +280,4 @@ def detect(path, model, locate=None):
         if "crop_weights" in model:
             scores = verification.rescore(image, boxes, labels, scores, model)
         order = np.argsort(-scores, kind="stable")
-    if image.shape[:2] != (h, w):
-        sy, sx = h/image.shape[0], w/image.shape[1]
-        boxes = np.rint(boxes * [sx, sy, sx, sy]).astype(int)
-    return [{"class": CLASSES[labels[i]], "box": boxes[i].tolist(), "score": float(scores[i])}
-            for i in order]
+    return boxes, labels, scores, order

@@ -83,16 +83,27 @@ def examples(path):
     return even.astype(np.float16), odd.astype(np.float16), cls, y.astype(np.float32)
 
 
-def fit(paths, workers, cache=None):
+def fit(paths, workers, cache=None, holdout=0):
     rows = features(examples, paths, workers, cache)
     groups = [[] for _ in CLASSES]
-    for row in rows:
+    counts = [0 for _ in CLASSES]
+    for i, row in enumerate(rows):
         if row is None:
             continue
         even, odd, cls, y = row
         for label in np.unique(cls):
             mask = cls == label
             groups[label].append((even[mask], odd[mask], y[mask]))
+            counts[label] += i < holdout
+    result = {}
+    if holdout:
+        partial = solve([g[n:] for g, n in zip(groups, counts)], workers)
+        result.update({"held_"+k: v for k, v in partial.items()})
+    result.update(solve(groups, workers))
+    return result
+
+
+def solve(groups, workers):
     logging.info("Fitting boundary adjustments for %d object categories", sum(map(bool, groups)))
     even, odd, _ = next(group[0] for group in groups if group)
     result = dict(even=np.zeros((len(CLASSES), even.shape[1], 5), np.float32),
@@ -130,15 +141,20 @@ def move(image, boxes, labels, model, step, tables):
     return np.hstack((left, right)).astype(int), quality
 
 
-def correct(image, boxes, labels, scores, model, tables=None):
-    boxes, q1 = move(image, boxes, labels, model, 1., tables)
-    boxes, q2 = move(image, boxes, labels, model, .6, tables)
+def align(image, boxes, labels, scores, model, tables=None):
+    first, q1 = move(image, boxes, labels, model, 1., tables)
+    boxes, q2 = move(image, first, labels, model, .6, tables)
     quality = np.clip(.55*q1+.45*q2-.6, -.65, .4)
     area = (boxes[:, 2:]-boxes[:, :2]).prod(1)/np.prod(image.shape[:2])
     # Weight the odds to keep the final confidence bounded.
     scores = np.minimum(scores, 1.-1.e-6)
     weighted = scores*np.exp(1.2*quality)*(.27/(.05+area))**.16
     scores = weighted/(1.-scores+weighted)
+    return boxes, scores, first, q1, q2
+
+
+def correct(image, boxes, labels, scores, model, tables=None):
+    boxes, scores, _, _, _ = align(image, boxes, labels, scores, model, tables)
     higher = scores[None, :] > scores[:, None]
     same = labels[:, None] == labels
     cover = (iou(boxes[:, None], boxes)*same*higher).max(1)

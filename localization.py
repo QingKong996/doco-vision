@@ -5,6 +5,7 @@ import logging
 import cv2
 import numpy as np
 from sklearn.ensemble import ExtraTreesRegressor
+from sklearn.model_selection import KFold
 
 import adaptive
 import calibration
@@ -246,8 +247,21 @@ def center_size(boxes):
     return boxes[:, :2]+.5*size, size
 
 
-def fit(paths, scene, model, workers, cache=None):
-    rows = features(examples, zip(paths, scene, strict=True), workers, cache, model=model)
+def fit(paths, scene, model, workers, cache=None, cross_fit=False):
+    rows = list(features(examples, zip(paths, scene, strict=True), workers, cache, model=model))
+    result = {}
+    if cross_fit:
+        folds = np.empty(len(paths), np.int8)
+        for i, (train, held) in enumerate(KFold(2, shuffle=True, random_state=42).split(paths)):
+            folds[held] = i
+            params = solve([rows[j] for j in train], workers)
+            result.update({f"held_fold{i}_" + k: v for k, v in params.items()})
+        result["held_folds"] = folds
+    result.update(solve(rows, workers))
+    return result
+
+
+def solve(rows, workers):
     x, y, boxes, truth = (np.concatenate(part) for part in zip(*rows))
     hits = y >= .5
     logging.info("Fitting %d candidate scores, %d positive", len(x), hits.sum())
@@ -274,13 +288,21 @@ def adjust(boxes, delta, wh):
     return np.hstack((left, right)).astype(int)
 
 
-def locate(image, model, tables=None):
-    boxes, labels, x = candidates(image, model, tables=tables)
-    scores = calibration.predict_quality(x, model) + .001
+def windows(image, model, tables, scene=None, ranker=None, *, rerank=False):
+    boxes, labels, x = candidates(image, model, scene, tables)
+    if ranker is None:
+        ranker = model
+    scores = calibration.predict_quality(x, ranker) + .001
     rects = boxes.copy()
     rects[:, 2:] -= rects[:, :2]
-    keep = cv2.dnn.NMSBoxesBatched(rects.tolist(), scores.tolist(), labels.tolist(), 0., .37, top_k=280)[:75]
-    params = {k[6:]: v for k, v in model.items() if k.startswith("shift_")}
+    overlap, top, cap = (.335, 620, 100) if rerank else (.37, 280, 75)
+    keep = cv2.dnn.NMSBoxesBatched(rects.tolist(), scores.tolist(), labels.tolist(), 0., overlap, top_k=top)
+    keep = np.asarray(keep[:cap], dtype=int)
+    params = {k[6:]: v for k, v in ranker.items() if k.startswith("shift_")}
     delta = calibration.predict_quality(x[keep], params)
     moved = adjust(boxes[keep], delta, np.asarray(image.shape[1::-1]))
-    return moved, labels[keep], scores[keep]
+    return moved, labels[keep], scores[keep], boxes[keep], x[keep]
+
+
+def locate(image, model, tables=None):
+    return windows(image, model, tables)[:3]
