@@ -7,6 +7,7 @@ from sklearn.ensemble import ExtraTreesRegressor
 
 import alignment
 import localization
+import shape
 import verification
 from calibration import pack, predict_quality
 from checkpoints import features
@@ -145,13 +146,13 @@ def descriptors(image, model, tables, scene=None, ranker=None):
     scales = verification.SCALES[::2] if fast else verification.SCALES
     crops = verification.classify(image, boxes[ids], params, scales)
     x, ranking = evidence(boxes, labels, scores, data, ids, crops, params["rate"])
-    return boxes, labels, x, ranking
+    return boxes, labels, x, ranking, moved
 
 
 def examples(item, model):
     path, scene, fold = item
     ranker = {k[6:]: v for k, v in model.items() if k.startswith(f"fold{fold}_")}
-    boxes, labels, x, ranking = descriptors(read_image(path), model, {}, scene, ranker)
+    boxes, labels, x, ranking, _ = descriptors(read_image(path), model, {}, scene, ranker)
     y, valid = targets(boxes, labels, ranking, objects(path))
     return x[valid], y[valid]
 
@@ -163,6 +164,9 @@ def fit(train07, scene, model, workers, cache=None):
 
 
 def locate(image, model, tables=None):
-    boxes, labels, x, _ = descriptors(image, model, tables)
+    boxes, labels, x, _, moved = descriptors(image, model, tables)
     scores = predict(x, model)[:, 0]
+    if any(k.startswith("curve_") for k in model):
+        ids = np.argsort(-suppress(boxes, labels, scores), kind="stable")[:16]
+        boxes[ids] = shape.correct(image, moved[ids], labels[ids], model, tables)
     return boxes, labels, suppress(boxes, labels, scores)

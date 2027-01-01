@@ -83,7 +83,7 @@ def examples(path):
     return even.astype(np.float16), odd.astype(np.float16), cls, y.astype(np.float32)
 
 
-def fit(paths, workers, cache=None, holdout=0):
+def collect(paths, workers, cache=None, holdout=0):
     rows = features(examples, paths, workers, cache)
     groups = [[] for _ in CLASSES]
     counts = [0 for _ in CLASSES]
@@ -95,6 +95,11 @@ def fit(paths, workers, cache=None, holdout=0):
             mask = cls == label
             groups[label].append((even[mask], odd[mask], y[mask]))
             counts[label] += i < holdout
+    return groups, counts
+
+
+def fit(paths, workers, cache=None, holdout=0):
+    groups, counts = collect(paths, workers, cache, holdout)
     result = {}
     if holdout:
         partial = solve([g[n:] for g, n in zip(groups, counts)], workers)
@@ -131,14 +136,17 @@ def move(image, boxes, labels, model, step, tables):
     x = np.einsum("ij,ij->i", odd, model["border_odd"][labels])
     other = np.einsum("ij,ijk->ik", even, model["border_even"][labels]) + model["border_bias"][labels]
     delta = np.column_stack((x, other))
+    return step_boxes(image, boxes, delta, step), .6*delta[:, 4]+.4*delta[:, 5]
+
+
+def step_boxes(image, boxes, delta, step):
     wh = np.array(image.shape[1::-1])
     size = boxes[:, 2:]-boxes[:, :2]
     center = boxes[:, :2]+.5*size + size*np.clip(step*delta[:, :2], -.42, .42)
     radius = .5*size*np.exp(np.clip(step*delta[:, 2:4], -.56, .56))
     left = np.rint(center-radius).clip(0, wh-1)
     right = np.rint(center+radius).clip(left+1, wh)
-    quality = .6*delta[:, 4]+.4*delta[:, 5]
-    return np.hstack((left, right)).astype(int), quality
+    return np.hstack((left, right)).astype(int)
 
 
 def align(image, boxes, labels, scores, model, tables=None):

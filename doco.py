@@ -21,6 +21,7 @@ import localization
 import multiscale
 import parts
 import rerank
+import shape
 import templates
 import verification
 from checkpoints import checkpoint, fingerprint, load, save, score
@@ -215,6 +216,8 @@ def train_ranked(args, train07, train12):
             if key.startswith("crop_") and key not in ("crop_weights", "crop_mean", "crop_rate"):
                 held[key] = value
         model.update(stage("final", lambda: rerank.fit(train07, scores, held, args.workers, batches("final"))))
+    if args.polish:
+        model.update(stage("shape", lambda: shape.fit(paths, model, args.workers, batches("alignment"))))
     model.update(mirror=not (args.compact or args.fast), threshold=.3 if args.verify else .2)
     return model
 
@@ -273,6 +276,8 @@ def main():
                         help="Use scene, Fisher and template evidence for faster localized predictions")
     method.add_argument("--image", type=Path, help="Run one image with the saved model")
     method.add_argument("--replay", type=Path, help="Reuse a run's fitted model and VOC07 val split")
+    parser.add_argument("--polish", action="store_true",
+                        help="Apply a class-specific kernel to refine the most likely detections after ranking")
     parser.add_argument("--rerank", action="store_true",
                         help="Use crop verification and cross-fitted scores to keep one detection per object")
     parser.add_argument("--verify", action="store_true",
@@ -296,6 +301,8 @@ def main():
         parser.error("--fast uses reflection-invariant templates and does not support --mirror")
     if args.fast or args.compact or args.parts:
         args.localized = True
+    if args.polish:
+        args.rerank = True
     if args.rerank:
         if not (args.parts or args.fast) or args.train < 2 and not args.full_dev:
             parser.error("--rerank requires --fast or --parts and at least two VOC07 fitting images")
@@ -356,6 +363,7 @@ def main():
     stats["fast"] = bool(model.get("fast", False))
     stats["verify"] = "crop_weights" in model
     stats["rerank"] = "final_quality" in model
+    stats["polish"] = any(k.startswith("curve_") for k in model)
     save(args.run / "model.npz", model)
     logging.info("Scoring %d VOC07 val images", len(val))
     cache = None
