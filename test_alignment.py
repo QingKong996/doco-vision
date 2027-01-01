@@ -22,8 +22,7 @@ class AlignmentTests(unittest.TestCase):
 
     def test_layout_encodes_occupancy_and_ignores_difficult_positives(self):
         rows = [("cat", [0, 0, 90, 60], 0), ("dog", [5, 10, 75, 55], 1)]
-        with (patch("layout.objects", return_value=rows), patch("layout.ET.parse") as xml):
-            xml.return_value.findtext.side_effect = ["90", "60"]
+        with (patch("layout.objects", return_value=rows), patch("layout.image_size", return_value=(90, 60))):
             result = layout.targets(Path("JPEGImages/x.jpg"))
         cat, dog = (CLASSES.index(c) for c in ("cat", "dog"))
         self.assertEqual(result[dog, 0], -1.)

@@ -58,7 +58,7 @@ class Predictor:
             result = {"image": str(path), "detections": detections}
             if preview_dir is not None:
                 target = preview_dir / f"{i:05d}_{path.stem}_doco.jpg"
-                image = read_image(path, ignore_orientation="local" in self.model)
+                image = read_image(path, ignore_orientation="local" in self.model or "quality" in self.model)
                 preview(image, detections, target)
                 result["preview"] = str(target)
             yield result

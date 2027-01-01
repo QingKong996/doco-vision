@@ -18,7 +18,51 @@ import templates
 from checkpoints import features
 from fisher import read_image
 from regions import proposals
-from voc import CLASSES, iou, objects
+from voc import CLASSES, image_size, iou, objects
+
+
+def priors(paths):
+    geometry = []
+    present = np.zeros(len(CLASSES), np.float32)
+    for path in paths:
+        seen = set()
+        w, h = image_size(path)
+        for name, (x, y, r, b), diff in objects(path):
+            if diff:
+                continue
+            label = CLASSES.index(name)
+            seen.add(label)
+            geometry.append((label, np.log((r-x)/(b-y)), np.log((r-x)*(b-y)/(w*h))))
+        if seen:
+            present[list(seen)] += 1
+    if not geometry:
+        raise ValueError("The training split has no non-difficult objects")
+    return dict(prior=detector.shape_stats(geometry), bias_context=present/len(paths))
+
+
+def prescreen(boxes, wh, small, scene, prior, limit=410):
+    _, area, center, _, z, size = calibration.geometry(boxes, wh, prior)
+    penalty = np.exp(-.16*z*z-.03*size*size-.11*(center**2).sum(1)[:, None])
+    local = (small+.036)*penalty
+    absolute = local*np.maximum(.04, scene+.12)**.62
+    relative = local/(local.max(0)+.06)*np.maximum(.04, scene+.18)**.27
+    value = (absolute+.30*relative).max(1)
+    groups = np.digitize(area, [.013, .06, .23])
+    keep = np.zeros(len(area), bool)
+    count = np.diff(np.rint(np.array([0., .17, .40, .68, 1.])*limit).astype(int))
+    for group, n in enumerate(count):
+        ids = np.flatnonzero(groups == group)
+        if len(ids) <= n:
+            keep[ids] = True
+            continue
+        rects = boxes[ids].copy()
+        rects[:, 2:] -= rects[:, :2]
+        chosen = cv2.dnn.NMSBoxes(rects.tolist(), (value[ids]+1.).tolist(), 0., .68, top_k=int(n*3.5))
+        keep[ids[np.asarray(chosen, dtype=int)[:n]]] = True
+        if len(chosen) < n:
+            rest = ids[~keep[ids]]
+            keep[rest[np.argsort(-value[rest], kind="stable")[:n-len(chosen)]]] = True
+    return np.flatnonzero(keep)
 
 
 def shortlist(score, area):
@@ -79,7 +123,9 @@ def boundary_features(field, boxes, ids):
 def descriptors(field, boxes, anchors, wh, model, maps, diff, context, scene):
     spatial = scene[len(CLASSES):]
     scene = scene[:len(CLASSES)]
-    if model.get("compact", False):
+    if model.get("fast", False):
+        local = .35*maps[0] + .65*maps[1]
+    elif model.get("compact", False):
         local = .47*maps[0] + .53*maps[1]
     elif "part_weights" in model:
         base, dense, small, scaled, part = maps
@@ -129,6 +175,19 @@ def candidates(image, model, scene=None, tables=None):
     field = contours.ContourField(image)
     raw = proposals(image)
     boxes = np.vstack((raw, contours.proposals(image, field=field)))
+    if tables is None:
+        tables = {}
+    if model.get("fast", False):
+        wh = np.array([w, h])
+        if scene is None:
+            scene = context.predict(image, model)
+        small = templates.score_regions(image, boxes, model, tables)
+        ids = prescreen(boxes, wh, small, scene[:len(CLASSES)], model["prior"])
+        boxes, small = boxes[ids], small[ids]
+        grid = templates.grids(image, boxes, tables=tables)
+        part = parts.scores(grid, boxes, model)
+        return descriptors(field, boxes, (ids < len(raw)).sum(), wh, model, (small, part),
+                           np.abs(small-part), scene[:len(CLASSES)], scene)
     a, c, xy, _ = detector.score_regions(image, boxes, model)
     compact = model.get("compact", False)
     if not compact or model.get("mirror", False):
@@ -138,8 +197,6 @@ def candidates(image, model, scene=None, tables=None):
         first, c = (a+b)*.5, (c+d)*.5
     else:
         first = a
-    if tables is None:
-        tables = {}
     if compact:
         if scene is None:
             scene = context.predict(image, model)

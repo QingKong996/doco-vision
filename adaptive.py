@@ -116,46 +116,29 @@ def memberships(grid, nx, ny):
     return rows, idx, u, v, log_scale[rows]
 
 
-def pool(image, boxes, model):
-    wh = np.float32(image.shape[1::-1])
-    boxes = np.asarray(boxes, np.float32)
-    xy = boxes / np.tile(wh, 2)
-    layers = selected_levels(boxes, wh)
-    rows, cols, values = [], [], []
+def pool(xy, levels, values, model):
+    rows, cols = [], []
     offsets = 0
-    moments = np.zeros((MOMENTS, len(boxes)*WORDS), np.float32)
-    active = [np.flatnonzero((layers > j) & (layers <= j+4)).astype(np.int32)
-              for j in range(len(SCALES))]
-    for j, raw, ny, nx in patches(image, active):
-        ids = active[j]
-        grid = xy[ids]*np.float32([nx, ny, nx, ny])
+    moments = np.zeros((MOMENTS, len(xy)*WORDS), np.float32)
+    for key, vectors, ny, nx in levels:
+        grid = xy*np.float32([nx, ny, nx, ny])
         box, idx, u, v, scale = memberships(grid, nx, ny)
-        key, vectors = encode(raw, model)
-        vectors = vectors.reshape(-1, RESIDUALS)
-        key = key.ravel()
         a = np.abs(u)
         moment = (1.5*(a-.5), v, u*u-.33, v*v-.33, u*v, u, scale, a*v)
         for rank in (0, 1):
             keep = slice(None) if rank == 0 else vectors[idx+1, 0] > 0
             patch = idx[keep]+rank
-            dst = ids[box[keep]]*WORDS + key[patch]
+            dst = box[keep]*WORDS + key[patch]
             mass = vectors[patch, 0]
             rows.append(dst)
             cols.append(patch+offsets)
             for target, x in zip(moments, moment):
                 target += np.bincount(dst, mass*x[keep], minlength=len(target))
-        values.append(vectors)
         offsets += len(vectors)
 
     dst, src = np.concatenate(rows), np.concatenate(cols)
-    # Each row describes one (box, visual word) pair, each column one local assignment.
-    mapping = csr_matrix((np.ones(len(dst), np.float32), (dst, src)), shape=(len(boxes)*WORDS, offsets))
-    stats = mapping @ np.vstack(values)
-    return np.hstack((stats, moments.T)).reshape(len(boxes), WORDS, RESIDUALS+MOMENTS)
-
-
-def features(image, boxes, model):
-    result = pool(image, boxes, model)
+    mapping = csr_matrix((np.ones(len(dst), np.float32), (dst, src)), shape=(len(xy)*WORDS, offsets))
+    result = np.hstack((mapping @ values, moments.T)).reshape(len(xy), WORDS, RESIDUALS+MOMENTS)
     mass = np.maximum(result[:, :, 0].sum(1), 1)
     result /= np.sqrt(mass[:, None, None]*model["mass"][None, :, None])
     np.copysign(np.sqrt(np.abs(result)), result, out=result)
@@ -165,6 +148,35 @@ def features(image, boxes, model):
     x = result.reshape(len(result), -1)
     x /= np.sqrt(np.einsum("ij,ij->i", x, x)[:, None]+1.e-7)
     return x
+
+
+def batches(image, boxes, model, batch=120):
+    wh = np.float32(image.shape[1::-1])
+    boxes = np.asarray(boxes, np.float32)
+    xy = boxes / np.tile(wh, 2)
+    layers = selected_levels(boxes, wh)
+    active = [np.flatnonzero((layers > j) & (layers <= j+4)) for j in range(len(SCALES))]
+    window = []
+    for j, raw, ny, nx in patches(image, active):
+        key, vectors = encode(raw, model)
+        # Each window uses four consecutive levels, encoded once and reused by nearby scales.
+        window.append((key.ravel(), vectors.reshape(-1, RESIDUALS), ny, nx))
+        window = window[-4:]
+        ids = np.flatnonzero(layers == j+1)
+        if not len(ids):
+            continue
+        values = np.vstack([item[1] for item in window])
+        for i in range(0, len(ids), batch):
+            keep = ids[i:i+batch]
+            yield keep, pool(xy[keep], window, values, model)
+        del values
+
+
+def features(image, boxes, model):
+    result = np.empty((len(boxes), WORDS*(RESIDUALS+MOMENTS)), np.float32)
+    for ids, block in batches(image, boxes, model):
+        result[ids] = block
+    return result
 
 
 def examples(path, model):
@@ -239,5 +251,7 @@ def fit(train07, train12, model, workers, cache=None):
 
 
 def score(image, boxes, model):
-    x = features(image, boxes, parameters(model))
-    return x @ model["adaptive_weights"] + model["adaptive_intercept"]
+    result = np.empty((len(boxes), len(CLASSES)), np.float32)
+    for ids, block in batches(image, boxes, parameters(model)):
+        result[ids] = block @ model["adaptive_weights"] + model["adaptive_intercept"]
+    return result

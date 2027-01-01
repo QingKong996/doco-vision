@@ -1,11 +1,9 @@
 """Estimate class-specific size, position and occupancy from image-level evidence."""
 
-import xml.etree.ElementTree as ET
-
 import numpy as np
 from sklearn.decomposition import PCA
 
-from voc import CLASSES, objects
+from voc import CLASSES, image_size, objects
 
 X, Y = np.meshgrid(np.arange(3)/3, np.arange(3)/3)
 ORIGINS = np.column_stack((X.ravel(), Y.ravel()))
@@ -16,8 +14,7 @@ WIDTH = 32
 
 
 def targets(path):
-    xml = ET.parse(path.parent.parent / "Annotations" / path.with_suffix(".xml").name)
-    w, h = (float(xml.findtext("size/"+k)) for k in ("width", "height"))
+    w, h = image_size(path)
     rows = np.zeros((len(CLASSES)+1, WIDTH), np.float32)
     ignore = np.zeros(len(rows), bool)
     for name, box, difficult in objects(path):

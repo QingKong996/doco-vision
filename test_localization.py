@@ -62,6 +62,23 @@ class LocalizationTests(unittest.TestCase):
             single = adaptive.features(image, boxes[i:i+1], params)
             np.testing.assert_allclose(matrix[i], single[0], atol=2e-5)
 
+    def test_window_batches_preserve_input_order_and_scores(self):
+        rng = np.random.default_rng(17)
+        image = rng.integers(256, size=(64, 96, 3), dtype=np.uint8)
+        params = dict(offset=np.zeros(144), projection=rng.normal(0, .08, (144, 48)),
+                      centers=rng.normal(size=(128, 48)), sigma=np.ones((128, 48)),
+                      mass=np.full(128, 1/128), bias=np.zeros(128))
+        params = {k: v.astype(np.float32) for k, v in params.items()}
+        model = {"adaptive_" + k: v for k, v in params.items()}
+        w = rng.normal(0, .2, (13440, len(CLASSES))).astype(np.float32)
+        bias = rng.random(len(CLASSES), dtype=np.float32)
+        model.update(adaptive_weights=w, adaptive_intercept=bias)
+        boxes = np.array([[0, 0, 96, 64], [25, 12, 41, 23], [12, 8, 56, 43]])
+        ids = rng.permutation(np.repeat(np.arange(len(boxes)), 123))
+        ref = np.vstack([adaptive.features(image, b[None], params)[0] for b in boxes])
+        result = adaptive.score(image, boxes[ids], model)
+        np.testing.assert_allclose(result, (ref @ w + bias)[ids], atol=2e-5)
+
     def test_ridge_quality_target_and_diagonal_regularizer(self):
         rng = np.random.default_rng(17)
         x = rng.normal(size=(40, 6)).astype(np.float32)

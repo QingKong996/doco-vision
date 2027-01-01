@@ -13,8 +13,27 @@ def subset(root, year, split, count):
     return [base / "JPEGImages" / f"{ids[i]}.jpg" for i in indices]
 
 
+def development_sets(root, train, val):
+    train07 = subset(root, 2007, "train", train)
+    train12 = subset(root, 2012, "trainval", train)
+    validation = subset(root, 2007, "val", val)
+    files = train07 + train12 + validation
+    if len({p.stem for p in files}) != len(files):
+        raise ValueError("Duplicate image IDs in the VOC development splits")
+    return train07, train12, validation
+
+
+def annotation(image):
+    return ET.parse(image.parent.parent / "Annotations" / image.with_suffix(".xml").name)
+
+
+def image_size(image):
+    xml = annotation(image)
+    return int(xml.findtext("size/width")), int(xml.findtext("size/height"))
+
+
 def objects(image):
-    xml = ET.parse(image.parent.parent / "Annotations" / image.with_suffix(".xml").name)
+    xml = annotation(image)
     for obj in xml.findall("object"):
         x, y, r, b = (int(obj.findtext("bndbox/" + k)) for k in ("xmin", "ymin", "xmax", "ymax"))
         yield obj.findtext("name"), (x - 1, y - 1, r, b), int(obj.findtext("difficult", "0"))

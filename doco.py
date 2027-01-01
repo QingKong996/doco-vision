@@ -1,6 +1,5 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 import json
 import logging
 from pathlib import Path
@@ -22,9 +21,10 @@ import localization
 import multiscale
 import parts
 import templates
-from checkpoints import checkpoint, load, save
+import verification
+from checkpoints import checkpoint, fingerprint, load, save, score
 from fisher import ImageError, read_image
-from voc import CLASSES, iou, objects, subset
+from voc import CLASSES, development_sets, iou, objects, subset
 from workers import map_images
 
 
@@ -132,17 +132,8 @@ def detect(path, model):
 def train_ranked(args, train07, train12):
     paths = train07 + train12
     if args.resume:
-        key = sha256()
-        key.update(bytes([args.multiscale, args.localized, args.compact, args.parts]))
-        for path in paths:
-            key.update(str(path.resolve()).encode())
-            key.update(str(path.stat().st_mtime_ns).encode())
-            xml = path.parent.parent / "Annotations" / path.with_suffix(".xml").name
-            key.update(str(xml.stat().st_mtime_ns).encode())
-        for source in sorted(Path(__file__).parent.glob("*.py")):
-            if not source.name.startswith("test_"):
-                key.update(source.read_bytes())
-        cache = args.run / ".cache" / key.hexdigest()[:20]
+        options = [args.multiscale, args.localized, args.compact, args.parts, args.fast]
+        cache = args.run / ".cache" / fingerprint(paths, options=options)
         cache.mkdir(parents=True, exist_ok=True)
 
     def stage(name, build):
@@ -152,7 +143,10 @@ def train_ranked(args, train07, train12):
         return cache / name if args.resume else None
 
     def baseline():
-        full, partial = detector.fit(paths, args.workers, len(train07))
+        if args.fast:
+            full, partial = localization.priors(paths), localization.priors(train12)
+        else:
+            full, partial = detector.fit(paths, args.workers, len(train07))
         return {**full, **{"held_" + k: v for k, v in partial.items()}}
 
     def spatial():
@@ -176,24 +170,26 @@ def train_ranked(args, train07, train12):
     model.update(extra)
     if args.multiscale:
         merge(stage("templates", lambda: templates.fit(train07, train12, args.workers)))
-        if not args.compact:
+        if not (args.compact or args.fast):
             merge(stage("dense", lambda: multiscale.fit(train07, train12, extra, args.workers,
                                                        batches("dense"))))
             held.update({k: v for k, v in extra.items() if k not in ("scene_weights", "scene_intercept")})
-    if args.compact:
+    if args.parts or args.fast:
+        def appearance():
+            vocab = stage("part_vocab", lambda: parts.codebook(train12, args.workers))
+            return parts.fit(train07, train12, vocab, args.workers, batches("parts"))
+
+        merge(stage("parts", appearance))
+        held.update({k: v for k, v in model.items() if k.startswith("part_vocab_")})
+    if args.fast:
+        model["fast"] = held["fast"] = True
+    elif args.compact:
         model["compact"] = held["compact"] = True
     elif args.localized:
         def adaptive_regions():
             vocab = stage("scale_vocab", lambda: adaptive.codebook(paths, args.workers))
             return adaptive.fit(train07, train12, vocab, args.workers, batches("adaptive"))
 
-        def appearance():
-            vocab = stage("part_vocab", lambda: parts.codebook(train12, args.workers))
-            return parts.fit(train07, train12, vocab, args.workers, batches("parts"))
-
-        if args.parts:
-            merge(stage("parts", appearance))
-            held.update({k: v for k, v in model.items() if k.startswith("part_vocab_")})
         merge(stage("adaptive", adaptive_regions))
         held.update({k: v for k, v in model.items()
                      if k.startswith("adaptive_") and k not in ("adaptive_weights", "adaptive_intercept")})
@@ -201,13 +197,17 @@ def train_ranked(args, train07, train12):
     model.update(stage(name, lambda: fit_rank(train07, scores, held, args.workers, batches(name))))
     if args.localized:
         model.update(stage("alignment", lambda: alignment.fit(paths, args.workers, batches("alignment"))))
-    model.update(mirror=not args.compact, threshold=.2)
+    if args.verify:
+        def crops():
+            vocab = stage("crop_vocab", lambda: verification.vocabulary(train12, args.workers))
+            return verification.fit(train07, train12, vocab, args.workers, batches("crop"))
+
+        model.update(stage("verification", crops))
+    model.update(mirror=not (args.compact or args.fast), threshold=.3 if args.verify else .2)
     return model
 
 
-def train(args):
-    train07 = subset(args.root, 2007, "train", args.train)
-    train12 = subset(args.root, 2012, "trainval", args.train)
+def train(args, train07, train12):
     paths = train07 + train12
     logging.info("VOC07 train=%d VOC12 trainval=%d", len(train07), len(train12))
     start = perf_counter()
@@ -253,16 +253,20 @@ def main():
                         help="Add contour proposals, scale-normalized templates and dense Fisher regions")
     method.add_argument("--localized", action="store_true",
                         help="Use scale-adaptive Fisher vectors and correct centers and sizes before suppression")
+    method.add_argument("--fast", action="store_true",
+                        help="Screen windows with gradient templates and score selected regions with part statistics")
     method.add_argument("--parts", action="store_true",
                         help="Add an object-aligned vocabulary of local parts to the localized detector")
     method.add_argument("--compact", action="store_true",
                         help="Use scene, Fisher and template evidence for faster localized predictions")
     method.add_argument("--image", type=Path, help="Run one image with the saved model")
     method.add_argument("--replay", type=Path, help="Reuse a run's fitted model and VOC07 val split")
+    parser.add_argument("--verify", action="store_true",
+                        help="Fit and attach an independent object classifier to recheck the top detections")
     parser.add_argument("--mirror", action="store_true",
                         help="Average Fisher scores on original and horizontally flipped regions")
     parser.add_argument("--resume", action="store_true",
-                        help="Reuse completed fitting stages in this run directory")
+                        help="Reuse completed fitting stages and validation batches in this run directory")
     parser.add_argument("--limit", type=int, default=20, help="Maximum detections for a single image")
     parser.add_argument("--min-score", type=float, help="Score cutoff for a single image")
     parser.add_argument("--root", default="data/VOCdevkit")
@@ -274,14 +278,18 @@ def main():
     args = parser.parse_args()
     if min(args.workers, args.train, args.val, args.limit) < 1:
         parser.error("workers, limit and sample counts must be positive")
-    if args.compact or args.parts:
+    if args.fast and args.mirror:
+        parser.error("--fast uses reflection-invariant templates and does not support --mirror")
+    if args.fast or args.compact or args.parts:
         args.localized = True
+    if args.verify and not args.localized:
+        parser.error("--verify requires --localized, --compact, --parts or --fast")
     if args.localized:
         args.multiscale = True
     if args.multiscale:
         args.ranked = True
-    if args.resume and not args.ranked:
-        parser.error("--resume requires --ranked, --multiscale, --compact, --localized or --parts")
+    if args.resume and not (args.ranked or args.replay):
+        parser.error("--resume requires --ranked, --multiscale, --compact, --localized, --fast, --parts or --replay")
     if args.ranked:
         args.fisher = True
     if args.full_dev:
@@ -310,10 +318,13 @@ def main():
     if args.replay:
         model = load_model(args.replay)
         stats = json.loads((args.replay / "timing.json").read_text())
-        args.val = stats["val"]
+        val = subset(args.root, 2007, "val", stats["val"])
         stats["reused_from"] = str(args.replay)
     else:
-        model, stats = train(args)
+        train07, train12, val = development_sets(args.root, args.train, args.val)
+        model, stats = train(args, train07, train12)
+        stats["fit_splits"] = ["VOC2007/train", "VOC2012/trainval"]
+    stats["evaluation_split"] = "VOC2007/val"
     if args.mirror:
         if "local" not in model:
             parser.error("--mirror needs a Fisher model")
@@ -324,17 +335,16 @@ def main():
     stats["localized"] = "shift_quality" in model
     stats["compact"] = bool(model.get("compact", False))
     stats["parts"] = "part_weights" in model
-    val = subset(args.root, 2007, "val", args.val)
+    stats["fast"] = bool(model.get("fast", False))
+    stats["verify"] = "crop_weights" in model
     save(args.run / "model.npz", model)
     logging.info("Scoring %d VOC07 val images", len(val))
-    start = perf_counter()
-    predictions = {}
-    for p, rows in zip(val, predict_many(val, model, args.workers), strict=True):
-        predictions[p.stem] = rows
-        if len(predictions) % 500 == 0:
-            logging.info("Predictions %d/%d", len(predictions), len(val))
-    elapsed = perf_counter() - start
-    stats.update(workers=args.workers, val=len(val), inference_s=elapsed,
+    cache = None
+    if args.resume:
+        key = fingerprint(val, model=args.run / "model.npz")
+        cache = args.run / ".cache" / ("validation-" + key)
+    predictions, elapsed, resumed = score(val, lambda paths: predict_many(paths, model, args.workers), cache)
+    stats.update(workers=args.workers, val=len(val), inference_s=elapsed, reused_predictions=resumed,
                  ms_per_image=elapsed*1000/len(val))
     for name, data in (("predictions", predictions), ("timing", stats)):
         (args.run / f"{name}.json").write_text(json.dumps(data))

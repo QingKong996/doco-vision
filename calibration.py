@@ -12,6 +12,7 @@ import contours
 import detector
 import multiscale
 import refine
+import verification
 from checkpoints import features as feature_batches
 from fisher import read_image
 from regions import proposals
@@ -264,6 +265,8 @@ def detect(path, model, locate=None):
     if "border_even" in model:
         labels = labels[order]
         boxes, scores = alignment.correct(image, boxes[order], labels, scores[order], model, tables)
+        if "crop_weights" in model:
+            scores = verification.rescore(image, boxes, labels, scores, model)
         order = np.argsort(-scores, kind="stable")
     if image.shape[:2] != (h, w):
         sy, sx = h/image.shape[0], w/image.shape[1]
