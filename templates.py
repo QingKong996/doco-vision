@@ -78,7 +78,7 @@ def _grid(table, boxes, n):
     return channels
 
 
-def grids(image, boxes, cells=10):
+def grids(image, boxes, cells=10, tables=None):
     h, w = image.shape[:2]
     boxes = np.asarray(boxes, np.float32).reshape(-1, 4)
     width, height = (boxes[:, 2:] - boxes[:, :2]).T
@@ -90,19 +90,21 @@ def grids(image, boxes, cells=10):
     x = np.empty((len(boxes), cells, cells, 36), np.float32)
     for level in np.unique(levels):
         idx = np.flatnonzero(levels == level)
-        frame = image
-        if level:
-            shape = (max(1, w >> int(level)), max(1, h >> int(level)))
-            frame = cv2.resize(image, shape, interpolation=cv2.INTER_AREA)
-        fh, fw = frame.shape[:2]
+        fw, fh = max(1, w >> int(level)), max(1, h >> int(level))
+        table = None if tables is None else tables.get(level)
+        if table is None:
+            frame = cv2.resize(image, (fw, fh), interpolation=cv2.INTER_AREA) if level else image
+            table = _integral(frame)
+            if tables is not None:
+                tables[level] = table
         scale = np.float32([fw/w, fh/h, fw/w, fh/h])
-        x[idx] = _grid(_integral(frame), boxes[idx]*scale, cells)
+        x[idx] = _grid(table, boxes[idx]*scale, cells)
     return x
 
 
-def _features(image, boxes):
+def _features(image, boxes, tables=None):
     boxes = np.asarray(boxes, np.float32).reshape(-1, 4)
-    channels = grids(image, boxes, cells=8)
+    channels = grids(image, boxes, cells=8, tables=tables)
     # Tie mirror-image template weights, including the reflected orientation bins.
     symmetric = channels[:, :, :4] + np.take(channels[:, :, 7:3:-1], MIRROR, axis=3)
     x = symmetric.reshape(len(boxes), DIM)
@@ -112,9 +114,9 @@ def _features(image, boxes):
     return x, ratio
 
 
-def score_regions(image, boxes, model):
+def score_regions(image, boxes, model, tables=None):
     """Score raw BGR pixels and N x 4 half-open xyxy boxes in voc.CLASSES order."""
-    x, r = _features(image, boxes)
+    x, r = _features(image, boxes, tables)
     w = model["template_weights"]
     # Apply the two template banks without expanding the descriptor matrix.
     result = x @ w[:DIM] + .75*r*(x @ w[DIM:-2])

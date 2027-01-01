@@ -235,18 +235,19 @@ def fit(paths, scene, model, workers, cache=None):
 def detect(path, model, locate=None):
     image = read_image(path)
     h, w = image.shape[:2]
-    if "dense_weights" in model and max(h, w) > 500:
+    if ("template_weights" in model or "dense_weights" in model) and max(h, w) > 500:
         # Match VOC resolution before constructing the 27-channel integral image.
         ratio = 500 / max(h, w)
         shape = (max(1, round(w*ratio)), max(1, round(h*ratio)))
         image = cv2.resize(image, shape, interpolation=cv2.INTER_AREA)
+    tables = {}
     if locate is None:
         boxes, labels, x = candidates(image, model)
         if x is None:
             return []
         scores = predict_quality(x, model) + .001
     else:
-        boxes, labels, scores = locate(image, model)
+        boxes, labels, scores = locate(image, model, tables)
         if not len(boxes):
             return []
     idx = np.argsort(-scores, kind="stable")
@@ -262,7 +263,7 @@ def detect(path, model, locate=None):
     order = np.argsort(-scores, kind="stable")[:20]
     if "border_even" in model:
         labels = labels[order]
-        boxes, scores = alignment.correct(image, boxes[order], labels, scores[order], model)
+        boxes, scores = alignment.correct(image, boxes[order], labels, scores[order], model, tables)
         order = np.argsort(-scores, kind="stable")
     if image.shape[:2] != (h, w):
         sy, sx = h/image.shape[0], w/image.shape[1]

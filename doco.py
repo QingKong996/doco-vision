@@ -20,6 +20,7 @@ import context
 import detector
 import localization
 import multiscale
+import parts
 import templates
 from checkpoints import checkpoint, load, save
 from fisher import ImageError, read_image
@@ -132,7 +133,7 @@ def train_ranked(args, train07, train12):
     paths = train07 + train12
     if args.resume:
         key = sha256()
-        key.update(bytes([args.multiscale, args.localized]))
+        key.update(bytes([args.multiscale, args.localized, args.compact, args.parts]))
         for path in paths:
             key.update(str(path.resolve()).encode())
             key.update(str(path.stat().st_mtime_ns).encode())
@@ -175,14 +176,24 @@ def train_ranked(args, train07, train12):
     model.update(extra)
     if args.multiscale:
         merge(stage("templates", lambda: templates.fit(train07, train12, args.workers)))
-        merge(stage("dense", lambda: multiscale.fit(train07, train12, extra, args.workers,
-                                                   batches("dense"))))
-        held.update({k: v for k, v in extra.items() if k not in ("scene_weights", "scene_intercept")})
-    if args.localized:
+        if not args.compact:
+            merge(stage("dense", lambda: multiscale.fit(train07, train12, extra, args.workers,
+                                                       batches("dense"))))
+            held.update({k: v for k, v in extra.items() if k not in ("scene_weights", "scene_intercept")})
+    if args.compact:
+        model["compact"] = held["compact"] = True
+    elif args.localized:
         def adaptive_regions():
             vocab = stage("scale_vocab", lambda: adaptive.codebook(paths, args.workers))
             return adaptive.fit(train07, train12, vocab, args.workers, batches("adaptive"))
 
+        def appearance():
+            vocab = stage("part_vocab", lambda: parts.codebook(train12, args.workers))
+            return parts.fit(train07, train12, vocab, args.workers, batches("parts"))
+
+        if args.parts:
+            merge(stage("parts", appearance))
+            held.update({k: v for k, v in model.items() if k.startswith("part_vocab_")})
         merge(stage("adaptive", adaptive_regions))
         held.update({k: v for k, v in model.items()
                      if k.startswith("adaptive_") and k not in ("adaptive_weights", "adaptive_intercept")})
@@ -190,7 +201,7 @@ def train_ranked(args, train07, train12):
     model.update(stage(name, lambda: fit_rank(train07, scores, held, args.workers, batches(name))))
     if args.localized:
         model.update(stage("alignment", lambda: alignment.fit(paths, args.workers, batches("alignment"))))
-    model.update(mirror=True, threshold=.2)
+    model.update(mirror=not args.compact, threshold=.2)
     return model
 
 
@@ -242,6 +253,10 @@ def main():
                         help="Add contour proposals, scale-normalized templates and dense Fisher regions")
     method.add_argument("--localized", action="store_true",
                         help="Use scale-adaptive Fisher vectors and correct centers and sizes before suppression")
+    method.add_argument("--parts", action="store_true",
+                        help="Add an object-aligned vocabulary of local parts to the localized detector")
+    method.add_argument("--compact", action="store_true",
+                        help="Use scene, Fisher and template evidence for faster localized predictions")
     method.add_argument("--image", type=Path, help="Run one image with the saved model")
     method.add_argument("--replay", type=Path, help="Reuse a run's fitted model and VOC07 val split")
     parser.add_argument("--mirror", action="store_true",
@@ -259,12 +274,14 @@ def main():
     args = parser.parse_args()
     if min(args.workers, args.train, args.val, args.limit) < 1:
         parser.error("workers, limit and sample counts must be positive")
+    if args.compact or args.parts:
+        args.localized = True
     if args.localized:
         args.multiscale = True
     if args.multiscale:
         args.ranked = True
     if args.resume and not args.ranked:
-        parser.error("--resume requires --ranked, --multiscale or --localized")
+        parser.error("--resume requires --ranked, --multiscale, --compact, --localized or --parts")
     if args.ranked:
         args.fisher = True
     if args.full_dev:
@@ -305,6 +322,8 @@ def main():
     stats["ranked"] = "quality" in model
     stats["multiscale"] = "dense_weights" in model
     stats["localized"] = "shift_quality" in model
+    stats["compact"] = bool(model.get("compact", False))
+    stats["parts"] = "part_weights" in model
     val = subset(args.root, 2007, "val", args.val)
     save(args.run / "model.npz", model)
     logging.info("Scoring %d VOC07 val images", len(val))

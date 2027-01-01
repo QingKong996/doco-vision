@@ -9,9 +9,12 @@ from sklearn.ensemble import ExtraTreesRegressor
 import adaptive
 import calibration
 import contours
+import context
 import detector
 import layout
 import multiscale
+import parts
+import templates
 from checkpoints import features
 from fisher import read_image
 from regions import proposals
@@ -76,8 +79,14 @@ def boundary_features(field, boxes, ids):
 def descriptors(field, boxes, anchors, wh, model, maps, diff, context, scene):
     spatial = scene[len(CLASSES):]
     scene = scene[:len(CLASSES)]
-    base, dense, small, scaled = maps
-    local = .20*base + .21*dense + .22*small + .37*scaled
+    if model.get("compact", False):
+        local = .47*maps[0] + .53*maps[1]
+    elif "part_weights" in model:
+        base, dense, small, scaled, part = maps
+        local = .14*base + .15*dense + .17*small + .25*scaled + .29*part
+    else:
+        base, dense, small, scaled = maps
+        local = .20*base + .21*dense + .22*small + .37*scaled
     p, area, center, ratio, z, size = calibration.geometry(boxes, wh, model["prior"])
     bias = np.exp(-.18*z*z-.04*size*size-.28*np.sum(center**2, axis=1)[:, None])
     score = np.maximum(.003, local+.05)*bias
@@ -115,18 +124,36 @@ def descriptors(field, boxes, anchors, wh, model, maps, diff, context, scene):
     return b, labels, np.column_stack(cues).astype(np.float32)
 
 
-def candidates(image, model, scene=None):
+def candidates(image, model, scene=None, tables=None):
     h, w = image.shape[:2]
     field = contours.ContourField(image)
     raw = proposals(image)
     boxes = np.vstack((raw, contours.proposals(image, field=field)))
     a, c, xy, _ = detector.score_regions(image, boxes, model)
-    flipped = boxes.copy()
-    flipped[:, [0, 2]] = w - boxes[:, [2, 0]]
-    b, d, _, _ = detector.score_regions(cv2.flip(image, 1), flipped, model)
-    scene, dense, small = multiscale.score(image, boxes, xy, model, scene)
-    maps = ((a+b)*.5, dense, small, adaptive.score(image, boxes, model))
-    return descriptors(field, boxes, len(raw), np.array([w, h]), model, maps, np.abs(a-b), (c+d)*.5, scene)
+    compact = model.get("compact", False)
+    if not compact or model.get("mirror", False):
+        flipped = boxes.copy()
+        flipped[:, [0, 2]] = w - boxes[:, [2, 0]]
+        b, d, _, _ = detector.score_regions(cv2.flip(image, 1), flipped, model)
+        first, c = (a+b)*.5, (c+d)*.5
+    else:
+        first = a
+    if tables is None:
+        tables = {}
+    if compact:
+        if scene is None:
+            scene = context.predict(image, model)
+        small = templates.score_regions(image, boxes, model, tables)
+        maps = (first, small)
+        diff = np.abs(first-small)
+    else:
+        scene, dense, small = multiscale.score(image, boxes, xy, model, scene, tables)
+        maps = [first, dense, small, adaptive.score(image, boxes, model)]
+        if "part_weights" in model:
+            grid = templates.grids(image, boxes, tables=tables)
+            maps.append(parts.scores(grid, boxes, model))
+        diff = np.abs(a-b)
+    return descriptors(field, boxes, len(raw), np.array([w, h]), model, maps, diff, c, scene)
 
 
 def targets(boxes, labels, annotations):
@@ -190,8 +217,8 @@ def adjust(boxes, delta, wh):
     return np.hstack((left, right)).astype(int)
 
 
-def locate(image, model):
-    boxes, labels, x = candidates(image, model)
+def locate(image, model, tables=None):
+    boxes, labels, x = candidates(image, model, tables=tables)
     scores = calibration.predict_quality(x, model) + .001
     rects = boxes.copy()
     rects[:, 2:] -= rects[:, :2]

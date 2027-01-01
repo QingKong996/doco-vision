@@ -52,12 +52,12 @@ def fit(train07, train12, scene, workers, cache=None):
     return fit_splits(RidgeFit(width, 1.5), batches(), workers, "dense_")
 
 
-def score(image, boxes, xy, model, scene):
+def score(image, boxes, xy, model, scene, tables=None):
     integral = context.field(image, context.parameters(model))
     if scene is None:
         scene = context.predict(image, model, integral)
     dense = pooled_scores(integral, xy, model["dense_weights"]) + model["dense_bias"]
-    return scene, dense, templates.score_regions(image, boxes, model)
+    return scene, dense, templates.score_regions(image, boxes, model, tables)
 
 
 def levels(area):

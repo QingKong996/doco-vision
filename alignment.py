@@ -13,9 +13,9 @@ from templates import MIRROR, grids
 from voc import CLASSES, iou, objects
 
 
-def describe(image, boxes):
+def describe(image, boxes, tables=None):
     boxes = np.asarray(boxes, np.float32)
-    grid = grids(image, boxes)
+    grid = grids(image, boxes, tables=tables)
     right = np.take(grid[:, :, 9:4:-1], MIRROR, axis=3)
     size = boxes[:, 2:]-boxes[:, :2]
     center = boxes[:, :2]+.5*size
@@ -115,8 +115,8 @@ def fit(paths, workers, cache=None):
     return {"border_"+key: value for key, value in result.items()}
 
 
-def move(image, boxes, labels, model, step):
-    even, odd = describe(image, boxes)
+def move(image, boxes, labels, model, step, tables):
+    even, odd = describe(image, boxes, tables)
     x = np.einsum("ij,ij->i", odd, model["border_odd"][labels])
     other = np.einsum("ij,ijk->ik", even, model["border_even"][labels]) + model["border_bias"][labels]
     delta = np.column_stack((x, other))
@@ -130,9 +130,9 @@ def move(image, boxes, labels, model, step):
     return np.hstack((left, right)).astype(int), quality
 
 
-def correct(image, boxes, labels, scores, model):
-    boxes, q1 = move(image, boxes, labels, model, 1.)
-    boxes, q2 = move(image, boxes, labels, model, .6)
+def correct(image, boxes, labels, scores, model, tables=None):
+    boxes, q1 = move(image, boxes, labels, model, 1., tables)
+    boxes, q2 = move(image, boxes, labels, model, .6, tables)
     quality = np.clip(.55*q1+.45*q2-.6, -.65, .4)
     area = (boxes[:, 2:]-boxes[:, :2]).prod(1)/np.prod(image.shape[:2])
     # Weight the odds to keep the final confidence bounded.
