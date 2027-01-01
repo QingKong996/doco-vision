@@ -5,11 +5,11 @@ import numpy as np
 
 import context
 import templates
-from fisher import pool_boxes, read_image
+from checkpoints import features
+from fisher import pool_boxes, pooled_scores, read_image
 from fitting import RidgeFit, fit_splits
 from regions import proposals
 from voc import CLASSES, iou, objects
-from workers import map_images
 
 
 def _regions(path, params):
@@ -39,13 +39,14 @@ def _regions(path, params):
     return x, np.asarray(labels), np.asarray(weights, np.float32), None
 
 
-def fit(train07, train12, scene, workers):
+def fit(train07, train12, scene, workers, cache=None):
     params = context.parameters(scene)
     width = params["centers"].shape[0] * (2*params["centers"].shape[1]+1)
 
     def batches():
         for prefix, paths in (("held_", train12), ("", train07)):
-            rows = map_images(_regions, paths, workers, params=params)
+            folder = cache / (prefix + "regions") if cache is not None else None
+            rows = features(_regions, paths, workers, folder, params=params)
             yield prefix, (r for r in rows if r is not None)
 
     return fit_splits(RidgeFit(width, 1.5), batches(), workers, "dense_")
@@ -55,10 +56,7 @@ def score(image, boxes, xy, model, scene):
     integral = context.field(image, context.parameters(model))
     if scene is None:
         scene = context.predict(image, model, integral)
-    dense = np.empty((len(boxes), len(CLASSES)), np.float32)
-    for start in range(0, len(boxes), 64):
-        chunk = slice(start, start+64)
-        dense[chunk] = pool_boxes(integral, xy[chunk]) @ model["dense_weights"] + model["dense_bias"]
+    dense = pooled_scores(integral, xy, model["dense_weights"]) + model["dense_bias"]
     return scene, dense, templates.score_regions(image, boxes, model)
 
 

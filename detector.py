@@ -8,7 +8,7 @@ from sklearn.linear_model import Ridge
 from threadpoolctl import threadpool_limits
 
 import refine
-from fisher import codebook, describe, pool_boxes, read_image
+from fisher import codebook, describe, pool_boxes, pooled_scores, read_image
 from regions import proposals
 from voc import CLASSES, iou, objects
 from workers import map_images
@@ -123,11 +123,7 @@ def fit(paths, workers, held_out=0):
 def region_scores(field, xy, hog, weights):
     # Score the large Fisher component in cache-sized blocks.
     boundary = field.shape[2]
-    result = hog @ weights[boundary:]
-    for start in range(0, len(xy), 96):
-        batch = slice(start, start+96)
-        result[batch] += pool_boxes(field, xy[batch]) @ weights[:boundary]
-    return result
+    return hog @ weights[boundary:] + pooled_scores(field, xy, weights[:boundary])
 
 
 def discount_nested(boxes, labels, scores, penalty=.55):

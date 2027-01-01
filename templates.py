@@ -46,10 +46,10 @@ def _integral(image):
     return cv2.integral(values.reshape(h, w, -1), sdepth=cv2.CV_32F)
 
 
-def _aligned(table, boxes):
+def _grid(table, boxes, n):
     center = (boxes[:, 2:] + boxes[:, :2]) * .5
-    size = np.maximum(6, boxes[:, 2:] - boxes[:, :2])
-    offsets = np.arange(-4, 5, dtype=np.float32) / 6
+    size = np.maximum(6 if n == 8 else 9, boxes[:, 2:] - boxes[:, :2])
+    offsets = np.arange(-n//2, n//2+1, dtype=np.float32) / (n-2)
     cuts = np.rint(center[:, :, None] + size[:, :, None]*offsets).astype(np.int32)
     x = cuts[:, 0].clip(0, table.shape[1]-1)
     y = cuts[:, 1].clip(0, table.shape[0]-1)
@@ -75,14 +75,10 @@ def _aligned(table, boxes):
     color = cells[..., 24:]
     color -= .75 * color.mean((1, 2), keepdims=True)
     channels[..., 33:] = .12*color.clip(-2, 2)
-    # Tie mirror-image template weights, including the reflected orientation bins.
-    symmetric = channels[:, :, :4] + np.take(channels[:, :, 7:3:-1], MIRROR, axis=3)
-    x = symmetric.reshape(len(boxes), DIM)
-    x /= np.sqrt(np.einsum("ij,ij->i", x, x)[:, None] + 1)
-    return x
+    return channels
 
 
-def _features(image, boxes):
+def grids(image, boxes, cells=10):
     h, w = image.shape[:2]
     boxes = np.asarray(boxes, np.float32).reshape(-1, 4)
     width, height = (boxes[:, 2:] - boxes[:, :2]).T
@@ -90,8 +86,8 @@ def _features(image, boxes):
         raise ValueError("Expected nonempty half-open xyxy boxes")
     # Bring large positives to the same pixel scale as small ones, preserving thin sides.
     side = np.minimum(np.sqrt(width*height), 2*np.minimum(width, height))
-    levels = np.floor(np.log2(np.maximum(1, side/24))).astype(np.int32)
-    x = np.empty((len(boxes), DIM), np.float32)
+    levels = np.floor(np.log2(np.maximum(1, side/(24 if cells == 8 else 33)))).astype(np.int32)
+    x = np.empty((len(boxes), cells, cells, 36), np.float32)
     for level in np.unique(levels):
         idx = np.flatnonzero(levels == level)
         frame = image
@@ -100,7 +96,18 @@ def _features(image, boxes):
             frame = cv2.resize(image, shape, interpolation=cv2.INTER_AREA)
         fh, fw = frame.shape[:2]
         scale = np.float32([fw/w, fh/h, fw/w, fh/h])
-        x[idx] = _aligned(_integral(frame), boxes[idx]*scale)
+        x[idx] = _grid(_integral(frame), boxes[idx]*scale, cells)
+    return x
+
+
+def _features(image, boxes):
+    boxes = np.asarray(boxes, np.float32).reshape(-1, 4)
+    channels = grids(image, boxes, cells=8)
+    # Tie mirror-image template weights, including the reflected orientation bins.
+    symmetric = channels[:, :, :4] + np.take(channels[:, :, 7:3:-1], MIRROR, axis=3)
+    x = symmetric.reshape(len(boxes), DIM)
+    x /= np.sqrt(np.einsum("ij,ij->i", x, x)[:, None] + 1)
+    width, height = (boxes[:, 2:] - boxes[:, :2]).T
     ratio = np.log(width/height).clip(-1.5, 1.5)[:, None]
     return x, ratio
 

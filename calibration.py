@@ -6,15 +6,16 @@ import cv2
 import numpy as np
 from sklearn.ensemble import ExtraTreesRegressor
 
+import alignment
 import context
 import contours
 import detector
 import multiscale
 import refine
+from checkpoints import features as feature_batches
 from fisher import read_image
 from regions import proposals
 from voc import CLASSES, iou, objects
-from workers import map_images
 
 
 def edges(image, boxes):
@@ -199,9 +200,12 @@ def pack(forest):
         left = np.where(tree.children_left < 0, idx, tree.children_left) + offset
         right = np.where(tree.children_right < 0, idx, tree.children_right) + offset
         nodes.append(np.column_stack((left, right, np.maximum(tree.feature, 0))))
+    values = np.concatenate([t.value[:, :, 0] for t in trees]).astype(np.float32)
+    if values.shape[1] == 1:
+        values = values[:, 0]
     return dict(roots=roots, branches=np.vstack(nodes).astype(np.int32),
                 splits=np.concatenate([t.threshold for t in trees]),
-                quality=np.concatenate([t.value.ravel() for t in trees]).astype(np.float32),
+                quality=values,
                 depth=max(t.max_depth for t in trees))
 
 
@@ -215,9 +219,9 @@ def predict_quality(x, model):
     return model["quality"][idx].mean(1, dtype=np.float64)
 
 
-def fit(paths, scene, model, workers):
+def fit(paths, scene, model, workers, cache=None):
     items = zip(paths, scene, strict=True)
-    rows = map_images(training_rows, items, workers, model=model)
+    rows = feature_batches(training_rows, items, workers, cache, model=model)
     features, targets = zip(*(r for r in rows if r is not None))
     x, y = np.vstack(features), np.concatenate(targets)
     logging.info("Calibrating %d detections from %d held-out training images", len(x), len(paths))
@@ -228,7 +232,7 @@ def fit(paths, scene, model, workers):
     return pack(forest.fit(x, y))
 
 
-def detect(path, model):
+def detect(path, model, locate=None):
     image = read_image(path)
     h, w = image.shape[:2]
     if "dense_weights" in model and max(h, w) > 500:
@@ -236,10 +240,15 @@ def detect(path, model):
         ratio = 500 / max(h, w)
         shape = (max(1, round(w*ratio)), max(1, round(h*ratio)))
         image = cv2.resize(image, shape, interpolation=cv2.INTER_AREA)
-    boxes, labels, x = candidates(image, model)
-    if x is None:
-        return []
-    scores = predict_quality(x, model) + .001
+    if locate is None:
+        boxes, labels, x = candidates(image, model)
+        if x is None:
+            return []
+        scores = predict_quality(x, model) + .001
+    else:
+        boxes, labels, scores = locate(image, model)
+        if not len(boxes):
+            return []
     idx = np.argsort(-scores, kind="stable")
     rects = boxes[idx].copy()
     rects[:, 2:] -= rects[:, :2]
@@ -251,6 +260,10 @@ def detect(path, model):
     covered = np.triu(iou(boxes[:, None], boxes)*different, k=1).max(0)
     scores *= 1 - .25*covered**2
     order = np.argsort(-scores, kind="stable")[:20]
+    if "border_even" in model:
+        labels = labels[order]
+        boxes, scores = alignment.correct(image, boxes[order], labels, scores[order], model)
+        order = np.argsort(-scores, kind="stable")
     if image.shape[:2] != (h, w):
         sy, sx = h/image.shape[0], w/image.shape[1]
         boxes = np.rint(boxes * [sx, sy, sx, sy]).astype(int)

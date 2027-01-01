@@ -62,7 +62,7 @@ def _snap(profile, start, end, pos, span):
     return p[np.arange(len(p)), best]
 
 
-class _Contours:
+class ContourField:
     def __init__(self, image):
         h, w = image.shape[:2]
         self.wh = np.maximum(2, np.rint(np.array([w, h])*48/max(w, h)).astype(np.int32))*8
@@ -78,9 +78,13 @@ class _Contours:
         mass = (.15 + self.edges.astype(np.float32)/255) * np.minimum(mag/high, 1)
         vertical = mass * gx / (gx + gy + 1e-6)
         horizontal = mass - vertical
-        self.sx = _profile(vertical) - .65*_profile(horizontal)
-        self.sy = _profile(horizontal.T) - .65*_profile(vertical.T)
+        self.cross_x = _profile(horizontal)
+        self.cross_y = _profile(vertical.T)
+        self.sx = _profile(vertical) - .65*self.cross_x
+        self.sy = _profile(horizontal.T) - .65*self.cross_y
         self.energy = cv2.integral(mass)
+        color = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb).astype(np.float32) / 255
+        self.channels = cv2.integral(np.dstack((vertical, horizontal, color)))
 
     def components(self):
         groups = []
@@ -104,13 +108,13 @@ class _Contours:
         center = ((boxes[:, :2]+boxes[:, 2:])/self.wh - 1)**2
         score = (.8*sides.mean(1) + .2*sides.min(1) + .55*density - .6*ring)
         score = score / (.08+density+ring)**.55 - .035*center.sum(1)
-        return score
+        return score, sides, density, ring, center
 
     def candidates(self):
         selected = []
         for grid, cells in _grid(*self.wh):
             if len(grid) > 600:
-                score = self.evidence(grid)
+                score = self.evidence(grid)[0]
                 # Reserve local maxima for each shape so texture cannot monopolize a scale.
                 peaks = np.full(175, -np.inf)
                 np.maximum.at(peaks, cells, score)
@@ -124,6 +128,30 @@ class _Contours:
         snapped = np.column_stack((_snap(self.sx, y, b, x, r-x), _snap(self.sy, x, r, y, b-y),
                                    _snap(self.sx, y, b, r-1, r-x)+1, _snap(self.sy, x, r, b-1, b-y)+1))
         return np.vstack((boxes, snapped, self.components()))
+
+    def features(self, boxes):
+        score, sides, density, ring, center = self.evidence(boxes)
+        crossing = _sides(boxes, self.cross_x, self.cross_y)
+        outer = _expand(boxes, .2, self.wh)
+        inside = _sum(self.channels, boxes)
+        outside = (_sum(self.channels, outer)-inside) / np.maximum(1, _area(outer)-_area(boxes))[:, None]
+        inside /= _area(boxes)[:, None]
+        contrast = np.abs(inside[:, 2:] - outside[:, 2:])
+        w, h = (boxes[:, 2:]-boxes[:, :2]).T
+        ratio = np.log(w/h)
+        # Pool relative edge strength in a 4 x 4 grid.
+        cuts = np.arange(5)
+        x = boxes[:, 0:1] + (w[:, None]*cuts+2)//4
+        y = boxes[:, 1:2] + (h[:, None]*cuts+2)//4
+        integral = self.energy[y[:, :, None], x[:, None, :]]
+        hist = np.diff(np.diff(integral, axis=1), axis=2).reshape(len(boxes), 16)
+        hist /= hist.sum(1, keepdims=True)+1
+        features = np.column_stack((score, center, ratio, np.abs(ratio), _area(boxes)/self.wh.prod(),
+                                    sides, sides.mean(1), sides.min(1), sides.std(1), density, ring,
+                                    crossing, crossing.mean(1)/(.03+density), crossing.max(1),
+                                    (density-ring)/(.03+density+ring), inside[:, :2], outside[:, :2],
+                                    contrast, contrast.sum(1), hist))
+        return features.astype(np.float32)
 
 
 def _select(boxes, score, area, limit):
@@ -150,16 +178,17 @@ def _select(boxes, score, area, limit):
     return boxes[idx[keep[:limit]]]
 
 
-def proposals(image, limit=800):
+def proposals(image, limit=800, field=None):
     """Return up to limit half-open int32 xyxy boxes for one raw BGR image."""
     if limit < 1:
         raise ValueError("limit must be positive")
     h, w = image.shape[:2]
     if min(w, h) < 8:
         return np.array([[0, 0, w, h]], np.int32)
-    field = _Contours(image)
+    if field is None:
+        field = ContourField(image)
     boxes = field.candidates()
-    score = field.evidence(boxes)
+    score = field.evidence(boxes)[0]
     boxes = np.rint(boxes*field.factor).astype(np.int32)
     valid = (boxes[:, :2] < boxes[:, 2:]).all(axis=1)
     return _select(boxes[valid], score[valid], w*h, limit)

@@ -10,6 +10,8 @@ from sklearn.decomposition import PCA
 from sklearn.mixture import GaussianMixture
 from threadpoolctl import threadpool_limits
 
+import layout
+from checkpoints import features as feature_batches
 from fisher import GRID, fisher_integral, pool_boxes, power_normalize, read_image, residuals, vocabulary
 from regions import gradient_map
 from voc import CLASSES, objects
@@ -92,10 +94,13 @@ def extract(path, model):
     return pyramid(read_image(path), model).astype(np.float16), y
 
 
-def solve(kernel, labels, workers):
+def solve(kernel, labels, workers, extra=None):
     count = len(labels)
     rate = (labels == 1).sum(0) / np.maximum(1, (labels >= 0).sum(0))
     targets = np.where(labels < 0, 0., labels-rate).astype(np.float32, order="F")
+    if extra is not None:
+        targets = np.asfortranarray(np.hstack((targets, extra)))
+        rate = np.r_[rate, np.zeros(extra.shape[1])]
     kernel.flat[::count+1] += .6
     with threadpool_limits(limits=min(workers, 6), user_api="blas"):
         _, dual, error = sposv(kernel, targets, lower=True, overwrite_a=True, overwrite_b=True)
@@ -104,10 +109,11 @@ def solve(kernel, labels, workers):
     return dual, rate.astype(np.float32)
 
 
-def fit(paths, n07, workers):
-    model = codebook(paths, workers)
+def fit(paths, n07, workers, vocabulary, cache=None, spatial=False):
+    model = vocabulary.copy()
     labels = np.empty((len(paths), len(CLASSES)), np.int8)
-    for i, (features, y) in enumerate(map_images(extract, paths, workers, model=model)):
+    rows = feature_batches(extract, paths, workers, cache, model=model)
+    for i, (features, y) in enumerate(rows):
         if i == 0:
             parts = np.empty((len(features), len(paths), features.shape[1]), np.float16)
         parts[:, i], labels[i] = features, y
@@ -115,6 +121,13 @@ def fit(paths, n07, workers):
             logging.info("Context descriptors %d/%d", i+1, len(paths))
 
     # The lower triangle contains both training kernels and the cross-split similarities.
+    extra, held = None, None
+    if spatial:
+        targets = np.stack([layout.targets(path) for path in paths])
+        with threadpool_limits(limits=min(workers, 6), user_api="blas"):
+            extra, params = layout.compress(targets)
+            held, partial = layout.compress(targets[n07:])
+        model.update(params)
     kernel = np.zeros((len(paths), len(paths)), np.float32, order="F")
     centers = []
     with threadpool_limits(limits=workers, user_api="blas"):
@@ -123,9 +136,11 @@ def fit(paths, n07, workers):
             centers.append(x.mean(0))
             x -= centers[-1]
             kernel = ssyrk(weight, x.T, beta=1., c=kernel, trans=1, lower=1, overwrite_c=True)
-        holdout, bias = solve(kernel[n07:, n07:].copy(order="F"), labels[n07:], workers)
+        holdout, bias = solve(kernel[n07:, n07:].copy(order="F"), labels[n07:], workers, held)
         scores = kernel[n07:, :n07].T @ holdout + bias
-        dual, bias = solve(kernel, labels, workers)
+        if spatial:
+            scores = layout.expand(scores, partial)
+        dual, bias = solve(kernel, labels, workers, extra)
         coefficients = []
         for block, center, weight in zip(parts, centers, WEIGHTS):
             x = block.astype(np.float32)
@@ -155,4 +170,5 @@ def predict(image, model, integral=None):
                               [0, 0, .5, 1], [.5, 0, 1, 1], [0, 0, .5, .5],
                               [0, .5, .5, 1], [.5, 0, 1, .5], [.5, .5, 1, 1]])
         pooled = pool_boxes(integral, windows)
-    return pooled.ravel() @ params["weights"] + params["intercept"]
+    scores = pooled.ravel() @ params["weights"] + params["intercept"]
+    return layout.expand(scores, params) if "layout_matrix" in params else scores

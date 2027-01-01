@@ -139,6 +139,35 @@ def pool_boxes(field, xy):
     return power_normalize(features)
 
 
+def pooled_scores(field, xy, weights):
+    # Nearby windows often hit the same cells. Sort by corners to reuse cache lines.
+    x, y = np.floor(xy[:, :2]*GRID).astype(np.int32).T
+    r, b = np.ceil(xy[:, 2:]*GRID).astype(np.int32).T
+    stride = GRID+1
+    corners = np.column_stack((b*stride+r, y*stride+r, b*stride+x, y*stride+x))
+    unique, inverse = np.unique(corners, axis=0, return_inverse=True)
+    table = field.reshape(stride*stride, -1)
+    batch = min(64, max(8, 300000//table.shape[1]))
+    block = np.empty((batch, table.shape[1]), np.float32)
+    scratch = np.empty_like(block)
+    scores = np.empty((len(unique), weights.shape[1]), np.float32)
+    for start in range(0, len(unique), batch):
+        ids = unique[start:start+batch]
+        buf, tmp = block[:len(ids)], scratch[:len(ids)]
+        table.take(ids[:, 0], axis=0, out=buf, mode="clip")
+        for j in (1, 2):
+            table.take(ids[:, j], axis=0, out=tmp, mode="clip")
+            buf -= tmp
+        table.take(ids[:, 3], axis=0, out=tmp, mode="clip")
+        buf += tmp
+        np.abs(buf, out=tmp)
+        np.sqrt(tmp, out=tmp)
+        np.copysign(tmp, buf, out=buf)
+        buf /= np.sqrt(np.einsum("ij,ij->i", buf, buf)[:, None]+1e-8)
+        scores[start:start+batch] = buf @ weights
+    return scores[inverse]
+
+
 def power_normalize(features):
     root = np.abs(features)
     np.sqrt(root, out=root)

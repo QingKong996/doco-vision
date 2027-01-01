@@ -18,13 +18,15 @@ class RidgeFit:
         self.rhs = np.zeros((width+1, len(CLASSES)), np.float32)
         self.targets = np.eye(len(CLASSES)+1, dtype=np.float32)[:, :-1]
 
-    def add(self, x, labels=None, weights=None):
+    def add(self, x, labels=None, weights=None, quality=None):
         if not len(x):
             return
         rows = np.ones((len(x), len(self.gram)), np.float32)
         rows[:, :-1] = x
         if labels is not None:
             targets = self.targets[labels]
+            if quality is not None:
+                targets *= quality[:, None]
             if weights is not None:
                 scale = np.sqrt(weights)[:, None]
                 rows *= scale
@@ -32,10 +34,10 @@ class RidgeFit:
             self.rhs += rows.T @ targets
         self.gram = ssyrk(1., rows.T, beta=1., c=self.gram, lower=True, overwrite_c=True)
 
-    def solve(self):
+    def solve(self, penalty=None):
         a = self.gram.copy(order="F")
-        a.flat[::len(a)+1] += self.alpha
-        a[-1, -1] -= self.alpha
+        idx = np.arange(len(a)-1)
+        a[idx, idx] += self.alpha if penalty is None else penalty
         _, coef, error = sposv(a, self.rhs, lower=True, overwrite_a=True)
         if error:
             raise np.linalg.LinAlgError(f"Region Cholesky factorization failed ({error})")
