@@ -165,13 +165,24 @@ def select(boxes, xywh, scores, xy, hog, model, wh):
             for i in np.argsort(-scores, kind="stable")]
 
 
+def score_regions(image, boxes, model):
+    field, xy, hog, scene = describe(image, boxes, model)
+    local = region_scores(field, xy, hog, model["local"]) + model["intercept"]
+    context = scene @ model["context"] + model["bias_context"]
+    return local, context, xy, hog
+
+
 def detect(path, model):
     image = read_image(path)
     h, w = image.shape[:2]
     boxes = proposals(image)
-    field, xy, hog, scene = describe(image, boxes, model)
-    local = region_scores(field, xy, hog, model["local"]) + model["intercept"]
-    context = scene @ model["context"] + model["bias_context"]
+    local, context, xy, hog = score_regions(image, boxes, model)
+    if model.get("mirror", False):
+        flipped = boxes.copy()
+        flipped[:, [0, 2]] = w - boxes[:, [2, 0]]
+        alt, scene, _, _ = score_regions(cv2.flip(image, 1), flipped, model)
+        local = (local + alt) * .5
+        context = (context + scene) * .5
     xywh = boxes.copy()
     xywh[:, 2:] -= xywh[:, :2]
     mu, sigma, log_size, spread = model["prior"].T
@@ -181,5 +192,6 @@ def detect(path, model):
     size = (np.log(area) - log_size) / spread
     center = (boxes[:, :2] + boxes[:, 2:]) / [w, h] - 1
     prior = np.exp(-.28*z*z - .16*size*size - .55*(center**2).sum(1, keepdims=True))
-    scores = (local + .05) * np.maximum(.04, context + .12)**.75 * prior * area**.18
+    exponent = .075 if model.get("mirror", False) else .18
+    scores = (local + .05) * np.maximum(.04, context + .12)**.75 * prior * area**exponent
     return select(boxes, xywh, scores, xy, hog, model, np.array([w, h]))

@@ -16,10 +16,20 @@ GRID = 24
 SCALES = (10, 16, 24, 36, 52)
 
 
-def read_image(path):
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+class ImageError(ValueError):
+    """The image could not be opened or decoded."""
+
+
+def read_image(path, *, ignore_orientation=True):
+    flags = cv2.IMREAD_COLOR
+    if ignore_orientation:
+        flags |= cv2.IMREAD_IGNORE_ORIENTATION
+    try:
+        image = cv2.imread(str(path), flags)
+    except cv2.error as error:
+        raise ImageError(f"Cannot read {path}") from error
     if image is None:
-        raise ValueError(f"Cannot read {path}")
+        raise ImageError(f"Cannot read {path}")
     return image
 
 

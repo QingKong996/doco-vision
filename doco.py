@@ -2,6 +2,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import multiprocessing as mp
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -13,6 +14,7 @@ from sklearn.preprocessing import normalize
 from threadpoolctl import threadpool_limits
 
 import detector
+from fisher import ImageError, read_image
 from voc import CLASSES, iou, objects, subset
 
 
@@ -87,9 +89,7 @@ def fit(paths, pool, baseline):
 def detect(path, model):
     if "local" in model:
         return detector.detect(path, model)
-    image = cv2.imread(str(path))
-    if image is None:
-        raise ValueError(f"Cannot read {path}")
+    image = read_image(path, ignore_orientation=False)
     boxes = list(windows(image))
     if "prior" in model:
         h, w = image.shape[:2]
@@ -131,8 +131,38 @@ def train(args, pool):
 
 
 def load_model(run):
-    with np.load(run / "model.npz") as saved:
+    run = Path(run)
+    with np.load(run / "model.npz" if run.is_dir() else run, allow_pickle=False) as saved:
         return dict(saved)
+
+
+def _init_worker(model, tolerant):
+    global _model, _tolerant
+    _model, _tolerant = model, tolerant
+    cv2.setNumThreads(1)
+    threadpool_limits(limits=1, user_api="blas")
+
+
+def _predict_one(path, model, tolerant):
+    try:
+        return detect(path, model)
+    except ImageError:
+        if tolerant:
+            return None
+        raise
+
+
+def _predict(path):
+    return _predict_one(path, _model, _tolerant)
+
+
+def predict_many(paths, model, workers, tolerant=False):
+    if workers == 1:
+        for path in paths:
+            yield _predict_one(path, model, tolerant)
+        return
+    with mp.Pool(workers, initializer=_init_worker, initargs=(model, tolerant)) as pool:
+        yield from pool.imap(_predict, paths, chunksize=4)
 
 
 def main():
@@ -143,6 +173,8 @@ def main():
     method.add_argument("--fisher", action="store_true")
     method.add_argument("--image", type=Path, help="Run one image with the saved model")
     method.add_argument("--replay", type=Path, help="Reuse a run's fitted model and VOC07 val split")
+    parser.add_argument("--mirror", action="store_true",
+                        help="Average Fisher scores on original and horizontally flipped regions")
     parser.add_argument("--limit", type=int, default=20, help="Maximum detections for a single image")
     parser.add_argument("--min-score", type=float, default=0., help="Score cutoff for a single image")
     parser.add_argument("--root", default="data/VOCdevkit")
@@ -159,9 +191,16 @@ def main():
             parser.error("--full-dev requires the memory-efficient Fisher detector")
         args.train = args.val = None
         args.fisher = True
+    if args.mirror and not (args.fisher or args.replay or args.image):
+        parser.error("--mirror needs a Fisher model")
     cv2.setNumThreads(1)
     if args.image:
-        rows = detect(args.image, load_model(args.run))
+        model = load_model(args.run)
+        if args.mirror:
+            if "local" not in model:
+                parser.error("--mirror needs a Fisher model")
+            model["mirror"] = True
+        rows = detect(args.image, model)
         results = [row for row in rows if row["score"] >= args.min_score]
         output = logging.getLogger("predictions")
         output.propagate = False
@@ -169,23 +208,28 @@ def main():
         output.info("%s", json.dumps(results[:args.limit]))
         return
     args.run.mkdir(exist_ok=True, parents=True)
-    with ThreadPoolExecutor(args.workers) as pool:
-        if args.replay:
-            model = load_model(args.replay)
-            stats = json.loads((args.replay / "timing.json").read_text())
-            args.val = stats["val"]
-            stats["reused_from"] = str(args.replay)
-        else:
+    if args.replay:
+        model = load_model(args.replay)
+        stats = json.loads((args.replay / "timing.json").read_text())
+        args.val = stats["val"]
+        stats["reused_from"] = str(args.replay)
+    else:
+        with ThreadPoolExecutor(args.workers) as pool:
             model, stats = train(args, pool)
-        val = subset(args.root, 2007, "val", args.val)
-        np.savez(args.run / "model.npz", **model)
-        logging.info("Scoring %d VOC07 val images", len(val))
-        start = perf_counter()
-        predictions = {}
-        for p, rows in zip(val, pool.map(lambda p: detect(p, model), val)):
-            predictions[p.stem] = rows
-            if len(predictions) % 500 == 0:
-                logging.info("Predictions %d/%d", len(predictions), len(val))
+    if args.mirror:
+        if "local" not in model:
+            parser.error("--mirror needs a Fisher model")
+        model["mirror"] = True
+    stats["mirror"] = bool(model.get("mirror", False))
+    val = subset(args.root, 2007, "val", args.val)
+    np.savez(args.run / "model.npz", **model)
+    logging.info("Scoring %d VOC07 val images", len(val))
+    start = perf_counter()
+    predictions = {}
+    for p, rows in zip(val, predict_many(val, model, args.workers), strict=True):
+        predictions[p.stem] = rows
+        if len(predictions) % 500 == 0:
+            logging.info("Predictions %d/%d", len(predictions), len(val))
     elapsed = perf_counter() - start
     stats.update(workers=args.workers, val=len(val), inference_s=elapsed,
                  ms_per_image=elapsed*1000/len(val))
