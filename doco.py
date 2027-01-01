@@ -22,11 +22,12 @@ import multiscale
 import parts
 import rerank
 import shape
+import separation
 import templates
 import verification
 from checkpoints import checkpoint, fingerprint, load, save, score
 from fisher import ImageError, read_image
-from voc import CLASSES, development_sets, iou, objects, subset
+from voc import CLASSES, FIT_SPLITS, VALIDATION, development_sets, image_digest, iou, objects, validation_set
 from workers import map_images
 
 
@@ -218,6 +219,8 @@ def train_ranked(args, train07, train12):
         model.update(stage("final", lambda: rerank.fit(train07, scores, held, args.workers, batches("final"))))
     if args.polish:
         model.update(stage("shape", lambda: shape.fit(paths, model, args.workers, batches("alignment"))))
+    if args.separate:
+        model.update(stage("pairs", lambda: separation.fit(train12, held, args.workers, batches("pairs"))))
     model.update(mirror=not (args.compact or args.fast), threshold=.3 if args.verify else .2)
     return model
 
@@ -276,6 +279,8 @@ def main():
                         help="Use scene, Fisher and template evidence for faster localized predictions")
     method.add_argument("--image", type=Path, help="Run one image with the saved model")
     method.add_argument("--replay", type=Path, help="Reuse a run's fitted model and VOC07 val split")
+    parser.add_argument("--separate", action="store_true",
+                        help="Recheck the leading detections for neighboring objects after box refinement")
     parser.add_argument("--polish", action="store_true",
                         help="Apply a class-specific kernel to refine the most likely detections after ranking")
     parser.add_argument("--rerank", action="store_true",
@@ -301,6 +306,8 @@ def main():
         parser.error("--fast uses reflection-invariant templates and does not support --mirror")
     if args.fast or args.compact or args.parts:
         args.localized = True
+    if args.separate:
+        args.polish = True
     if args.polish:
         args.rerank = True
     if args.rerank:
@@ -343,13 +350,14 @@ def main():
     if args.replay:
         model = load_model(args.replay)
         stats = json.loads((args.replay / "timing.json").read_text())
-        val = subset(args.root, 2007, "val", stats["val"])
+        val = validation_set(args.root, stats["val"], stats, model.get("fit_ids", ()))
         stats["reused_from"] = str(args.replay)
     else:
         train07, train12, val = development_sets(args.root, args.train, args.val)
         model, stats = train(args, train07, train12)
-        stats["fit_splits"] = ["VOC2007/train", "VOC2012/trainval"]
-    stats["evaluation_split"] = "VOC2007/val"
+        model["fit_ids"] = np.array([p.stem for p in train07 + train12])
+        stats.update(fit_splits=FIT_SPLITS, fit_digest=image_digest(train07+train12))
+    stats.update(evaluation_split=VALIDATION, val_digest=image_digest(val))
     if args.mirror:
         if "local" not in model:
             parser.error("--mirror needs a Fisher model")
@@ -364,6 +372,7 @@ def main():
     stats["verify"] = "crop_weights" in model
     stats["rerank"] = "final_quality" in model
     stats["polish"] = any(k.startswith("curve_") for k in model)
+    stats["separate"] = "pair_quality" in model
     save(args.run / "model.npz", model)
     logging.info("Scoring %d VOC07 val images", len(val))
     cache = None

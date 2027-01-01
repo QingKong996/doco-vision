@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from voc import CLASSES, iou, objects, subset
+from voc import CLASSES, VALIDATION, image_digest, iou, objects, validation_set
 
 
 def mistake(annotations, label, box, overlap):
@@ -90,11 +90,11 @@ if __name__ == "__main__":
         parser.error("Score thresholds must be finite")
     predictions = json.loads((args.run / "predictions.json").read_text())
     timing = args.run / "timing.json"
-    count = args.val
-    if count is None and timing.is_file():
-        count = json.loads(timing.read_text())["val"]
-    images = subset(args.root, 2007, "val", count)
+    stats = json.loads(timing.read_text()) if timing.is_file() else {}
+    count = args.val if args.val is not None else stats.get("val")
+    images = validation_set(args.root, count, stats)
     report = evaluate({p.stem: list(objects(p)) for p in images}, predictions, args.scores)
+    report.update(evaluation_split=VALIDATION, val_digest=image_digest(images))
     (args.run / "metrics.json").write_text(json.dumps(report, indent=2))
     logging.info("val=%d mAP=%s classes=%s", len(images), report["mAP"], report["classes"])
     for row in report["by_score"]:

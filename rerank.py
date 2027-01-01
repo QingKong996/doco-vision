@@ -8,6 +8,7 @@ from sklearn.ensemble import ExtraTreesRegressor
 import alignment
 import localization
 import shape
+import separation
 import verification
 from calibration import pack, predict_quality
 from checkpoints import features
@@ -169,4 +170,7 @@ def locate(image, model, tables=None):
     if any(k.startswith("curve_") for k in model):
         ids = np.argsort(-suppress(boxes, labels, scores), kind="stable")[:16]
         boxes[ids] = shape.correct(image, moved[ids], labels[ids], model, tables)
-    return boxes, labels, suppress(boxes, labels, scores)
+    values = suppress(boxes, labels, scores)
+    if "pair_quality" in model:
+        return separation.separate(image, boxes, labels, values, model, tables)
+    return boxes, labels, values

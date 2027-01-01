@@ -1,3 +1,4 @@
+from hashlib import sha256
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -11,6 +12,27 @@ def subset(root, year, split, count):
     ids = (base / "ImageSets/Main" / f"{split}.txt").read_text().split()
     indices = np.random.default_rng(42).permutation(len(ids))[:count]
     return [base / "JPEGImages" / f"{ids[i]}.jpg" for i in indices]
+
+
+FIT_SPLITS = ("VOC2007/train", "VOC2012/trainval")
+VALIDATION = "VOC2007/val"
+
+
+def image_digest(paths):
+    return sha256("\n".join(p.stem for p in paths).encode()).hexdigest()
+
+
+def validation_set(root, count, stats, fit_ids=()):
+    if tuple(stats.get("fit_splits", FIT_SPLITS)) != FIT_SPLITS or stats.get("evaluation_split", VALIDATION) != VALIDATION:
+        raise ValueError("Only development models and VOC2007 val predictions can be evaluated here")
+    paths = subset(root, 2007, "val", count)
+    if len({p.stem for p in paths}) != len(paths):
+        raise ValueError("Duplicate image IDs in VOC2007 val")
+    if set(fit_ids).intersection(p.stem for p in paths):
+        raise ValueError("Model training images overlap VOC2007 val")
+    if "val_digest" in stats and image_digest(paths) != stats["val_digest"]:
+        raise ValueError("VOC2007 val IDs differ from the recorded evaluation split")
+    return paths
 
 
 def development_sets(root, train, val):
