@@ -251,7 +251,7 @@ def detect(path, model, locate=None):
         boxes, labels, scores = locate(image, model, tables)
         if not len(boxes):
             return []
-    if "final_quality" in model:
+    if "final_quality" in model or "view_quality" in model:
         order = np.argsort(-scores, kind="stable")[:20]
     else:
         boxes, labels, scores, order = suppress(image, tables, boxes, labels, scores, model)

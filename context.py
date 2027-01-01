@@ -109,7 +109,7 @@ def solve(kernel, labels, workers, extra=None):
     return dual, rate.astype(np.float32)
 
 
-def fit(paths, n07, workers, vocabulary, cache=None, spatial=False):
+def fit(paths, n07, workers, vocabulary, cache=None, spatial=False, paired=False):
     model = vocabulary.copy()
     labels = np.empty((len(paths), len(CLASSES)), np.int8)
     rows = feature_batches(extract, paths, workers, cache, model=model)
@@ -140,16 +140,28 @@ def fit(paths, n07, workers, vocabulary, cache=None, spatial=False):
         scores = kernel[n07:, :n07].T @ holdout + bias
         if spatial:
             scores = layout.expand(scores, partial)
+        held_bias = bias
         dual, bias = solve(kernel, labels, workers, extra)
-        coefficients = []
+        coefficients, held_weights = [], []
         for block, center, weight in zip(parts, centers, WEIGHTS):
             x = block.astype(np.float32)
             x -= center
             coef = (x.T @ dual) * weight
             coefficients.append(coef)
             bias -= center @ coef
+            if paired:
+                partial_coef = (x[n07:].T @ holdout) * weight
+                held_weights.append(partial_coef)
+                held_bias -= center @ partial_coef
     model.update(weights=np.vstack(coefficients), intercept=bias)
-    return {"scene_" + name: value for name, value in model.items()}, scores
+    out = {"scene_" + name: value for name, value in model.items()}
+    if paired:
+        # Held-out crop predictions need a scene model fitted without VOC07 labels.
+        params = dict(vocabulary, weights=np.vstack(held_weights), intercept=held_bias)
+        if spatial:
+            params.update(partial)
+        out.update({"held_scene_"+k: v for k, v in params.items()})
+    return out, scores
 
 
 def parameters(model):

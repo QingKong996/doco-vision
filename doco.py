@@ -25,6 +25,7 @@ import shape
 import separation
 import templates
 import verification
+import views
 from checkpoints import checkpoint, fingerprint, load, save, score
 from fisher import ImageError, read_image
 from voc import CLASSES, FIT_SPLITS, VALIDATION, development_sets, image_digest, iou, objects, validation_set
@@ -100,6 +101,8 @@ def fit(paths, pool, baseline):
 
 
 def detect(path, model):
+    if "view_quality" in model:
+        return calibration.detect(path, model, views.locate)
     if "final_quality" in model:
         return calibration.detect(path, model, rerank.locate)
     if "shift_quality" in model:
@@ -157,7 +160,7 @@ def train_ranked(args, train07, train12):
     def spatial():
         vocabulary = stage("vocabulary", lambda: context.codebook(paths, args.workers))
         params, scores = context.fit(paths, len(train07), args.workers, vocabulary,
-                                     batches("context"), spatial=args.localized)
+                                     batches("context"), spatial=args.localized, paired=bool(args.views))
         return dict(params, held_scores=scores)
 
     model, held = {}, {}
@@ -170,9 +173,9 @@ def train_ranked(args, train07, train12):
                 model[key] = value
 
     merge(stage("regions", baseline))
-    extra = stage("context", spatial)
+    extra = stage("view_context" if args.views else "context", spatial)
     scores = extra.pop("held_scores")
-    model.update(extra)
+    merge(extra)
     if args.multiscale:
         merge(stage("templates", lambda: templates.fit(train07, train12, args.workers)))
         if not (args.compact or args.fast):
@@ -198,24 +201,29 @@ def train_ranked(args, train07, train12):
         merge(stage("adaptive", adaptive_regions))
         held.update({k: v for k, v in model.items()
                      if k.startswith("adaptive_") and k not in ("adaptive_weights", "adaptive_intercept")})
-    suffix = "_cross" if args.rerank else ""
+    cross_fit = args.rerank or bool(args.views)
+    suffix = "_cross" if cross_fit else ""
     if args.localized:
         merge(stage("localize"+suffix, lambda: localization.fit(
-            train07, scores, held, args.workers, batches("localize"), args.rerank)))
+            train07, scores, held, args.workers, batches("localize"), cross_fit)))
         merge(stage("alignment"+suffix, lambda: alignment.fit(
-            paths, args.workers, batches("alignment"), len(train07) if args.rerank else 0)))
+            paths, args.workers, batches("alignment"), len(train07) if cross_fit else 0)))
     else:
         model.update(stage("rank", lambda: calibration.fit(train07, scores, held, args.workers, batches("rank"))))
     if args.verify:
         def crops():
             vocab = stage("crop_vocab", lambda: verification.vocabulary(train12, args.workers))
-            return verification.fit(train07, train12, vocab, args.workers, batches("crop"), args.rerank)
+            return verification.fit(train07, train12, vocab, args.workers, batches("crop"), cross_fit)
 
         merge(stage("verification"+suffix, crops))
-    if args.rerank:
+    if cross_fit:
         for key, value in model.items():
             if key.startswith("crop_") and key not in ("crop_weights", "crop_mean", "crop_rate"):
                 held[key] = value
+    if args.views:
+        key = f"views_{args.views}"
+        model.update(stage(key, lambda: views.fit(train07, held, args.views, args.workers, batches(key))))
+    elif args.rerank:
         model.update(stage("final", lambda: rerank.fit(train07, scores, held, args.workers, batches("final"))))
     if args.polish:
         model.update(stage("shape", lambda: shape.fit(paths, model, args.workers, batches("alignment"))))
@@ -273,6 +281,8 @@ def main():
                         help="Use scale-adaptive Fisher vectors and correct centers and sizes before suppression")
     method.add_argument("--fast", action="store_true",
                         help="Screen windows with gradient templates and score selected regions with part statistics")
+    method.add_argument("--views", type=int, choices=(1, 6, 11), nargs="?", const=11,
+                        help="Compare alternate object categories across whole, mirrored and cropped images")
     method.add_argument("--parts", action="store_true",
                         help="Add an object-aligned vocabulary of local parts to the localized detector")
     method.add_argument("--compact", action="store_true",
@@ -302,6 +312,12 @@ def main():
     args = parser.parse_args()
     if min(args.workers, args.train, args.val, args.limit) < 1:
         parser.error("workers, limit and sample counts must be positive")
+    if args.views:
+        if args.rerank or args.polish or args.separate:
+            parser.error("--views fits an independent ranking and cannot use --rerank, --polish or --separate")
+        if not args.full_dev and args.train < 2:
+            parser.error("--views requires at least two VOC07 fitting images")
+        args.fast = args.verify = True
     if args.fast and args.mirror:
         parser.error("--fast uses reflection-invariant templates and does not support --mirror")
     if args.fast or args.compact or args.parts:
@@ -373,6 +389,7 @@ def main():
     stats["rerank"] = "final_quality" in model
     stats["polish"] = any(k.startswith("curve_") for k in model)
     stats["separate"] = "pair_quality" in model
+    stats["views"] = int(model.get("views", 0))
     save(args.run / "model.npz", model)
     logging.info("Scoring %d VOC07 val images", len(val))
     cache = None
