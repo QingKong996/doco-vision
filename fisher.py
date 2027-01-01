@@ -10,6 +10,7 @@ from sklearn.mixture import GaussianMixture
 from threadpoolctl import threadpool_limits
 
 from regions import aligned_hog, gradient_map, image_grid, normalized
+from workers import map_images
 
 SIDE = 256
 GRID = 24
@@ -55,22 +56,26 @@ def patches(image):
     return np.vstack(parts), channels[:, :, :8]
 
 
-def codebook(paths, pool, workers):
+def sample(path):
+    hist, _ = patches(read_image(path))
+    seed = int(path.stem.replace("_", ""))
+    return hist[np.random.default_rng(seed).choice(len(hist), 160, replace=False)]
+
+
+def codebook(paths, workers):
     rng = np.random.default_rng(42)
     chosen = rng.choice(paths, min(len(paths), 512), replace=False)
-
-    def sample(path):
-        hist, _ = patches(read_image(path))
-        seed = int(path.stem.replace("_", ""))
-        return hist[np.random.default_rng(seed).choice(len(hist), 160, replace=False)]
-
-    local = np.vstack(list(pool.map(sample, chosen)))
+    local = np.vstack(list(map_images(sample, chosen, workers)))
     logging.info("Estimating a visual vocabulary from %d training patches", len(local))
     with threadpool_limits(limits=workers):
         pca = PCA(40, whiten=True, svd_solver="covariance_eigh")
         z = pca.fit_transform(local.astype(np.float64))
         mixture = GaussianMixture(n_components=64, covariance_type="diag", random_state=42,
                                   reg_covar=.02, tol=.005, max_iter=50).fit(z)
+    return vocabulary(pca, mixture)
+
+
+def vocabulary(pca, mixture):
     sigma = np.sqrt(mixture.covariances_)
     bias = np.log(mixture.weights_) - np.log(sigma).sum(1)
     bias -= .5 * ((mixture.means_/sigma)**2).sum(1)
@@ -88,7 +93,7 @@ def patch_bins():
     return np.concatenate(bins)
 
 
-def fisher_integral(local, model):
+def residuals(local, model, bins, min_weight=0.):
     z = (local - model["offset"]) @ model["projection"]
     centers, sigma = model["centers"], model["sigma"]
     precision = 1 / (sigma*sigma)
@@ -99,17 +104,23 @@ def fisher_integral(local, model):
     logp[rows, best] = -np.inf
     second = logp.argmax(axis=1)
     weight = 1 / (1 + np.exp(logp[rows, second] - maximum))
-    words = np.concatenate((best, second))
-    residual = (np.tile(z, (2, 1)) - centers[words]) / sigma[words]
+    keep = np.flatnonzero(weight <= 1-min_weight) if min_weight else slice(None)
+    words = np.concatenate((best, second[keep]))
+    residual = (np.vstack((z, z[keep])) - centers[words]) / sigma[words]
     values = np.column_stack((np.ones(len(words), dtype=np.float32), residual,
                               (residual*residual-1)*.70710678))
-    values *= (np.concatenate((weight, 1-weight)) / np.sqrt(model["mass"][words]))[:, None]
-    # Combine repeated word assignments before constructing the summed-area table.
-    index = np.tile(patch_bins(), 2) * len(centers) + words
+    values *= (np.concatenate((weight, 1-weight[keep])) / np.sqrt(model["mass"][words]))[:, None]
+    index = np.concatenate((bins, bins[keep])) * len(centers) + words
     order = index.argsort(kind="stable")
-    keys, first = np.unique(index[order], return_index=True)
-    field = np.zeros(((GRID+1)**2 * len(centers), values.shape[1]), np.float32)
-    field[keys] = np.add.reduceat(values[order], first, axis=0)
+    keys = index[order]
+    first = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+    return keys[first], np.add.reduceat(values[order], first, axis=0)
+
+
+def fisher_integral(local, model):
+    keys, values = residuals(local, model, patch_bins())
+    field = np.zeros(((GRID+1)**2 * len(model["centers"]), values.shape[1]), np.float32)
+    field[keys] = values
     field = field.reshape(GRID+1, GRID+1, -1)
     for i in range(1, GRID+1):
         field[i] += field[i-1]
@@ -125,6 +136,10 @@ def pool_boxes(field, xy):
     features -= field[top, right]
     features -= field[bottom, left]
     features += field[top, left]
+    return power_normalize(features)
+
+
+def power_normalize(features):
     root = np.abs(features)
     np.sqrt(root, out=root)
     np.copysign(root, features, out=features)

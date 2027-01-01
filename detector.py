@@ -11,6 +11,7 @@ import refine
 from fisher import codebook, describe, pool_boxes, read_image
 from regions import proposals
 from voc import CLASSES, iou, objects
+from workers import map_images
 
 
 def training_boxes(path, image):
@@ -54,41 +55,39 @@ def shape_stats(geometry):
     return np.float32(stats)
 
 
-def fit(paths, pool, workers):
-    model = codebook(paths, pool, workers)
+def extract(path, model):
+    image = read_image(path)
+    boxes, labels, geometry, jitter = training_boxes(path, image)
+    if not len(boxes):
+        return None
+    samples = None
+    if jitter:
+        extra, classes, shifts = zip(*jitter)
+        boxes = np.vstack((boxes, extra))
+    field, xy, hog, scene = describe(image, boxes, model)
+    n = len(labels)
+    regions = np.hstack((pool_boxes(field, xy[:n]), hog[:n]))
+    if jitter:
+        samples = refine.features(xy[n:], hog[n:]), classes, shifts
+    return regions, scene, labels, geometry, samples
+
+
+def fit_classifiers(model, rows, workers):
     categories = np.eye(len(CLASSES)+1, dtype=np.float32)[:, :-1]
-
-    def extract(path):
-        image = read_image(path)
-        boxes, labels, geometry, jitter = training_boxes(path, image)
-        if not len(boxes):
-            return None
-        samples = None
-        if jitter:
-            extra, classes, shifts = zip(*jitter)
-            boxes = np.vstack((boxes, extra))
-        field, xy, hog, scene = describe(image, boxes, model)
-        n = len(labels)
-        regions = np.hstack((pool_boxes(field, xy[:n]), hog[:n]))
-        if jitter:
-            samples = refine.features(xy[n:], hog[n:]), classes, shifts
-        return regions, scene, categories[labels], geometry, samples
-
-    features, scenes, targets, present = [], [], [], []
-    geometry = []
-    corrections = []
-    for i, result in enumerate(pool.map(extract, paths), 1):
-        if result is not None:
-            x, scene, y, positive_boxes, samples = result
-            if samples is not None:
-                corrections.append(samples)
-            features.append(x)
-            scenes.append(scene)
-            targets.append(y)
-            present.append(y.max(0))
-            geometry.extend(positive_boxes)
-        if i % 500 == 0:
-            logging.info("Training features %d/%d", i, len(paths))
+    features, scenes, targets, present, geometry, corrections = [], [], [], [], [], []
+    for result in rows:
+        if result is None:
+            continue
+        x, scene, labels, positive_boxes, samples = result
+        if samples is not None:
+            corrections.append(samples)
+        features.append(x)
+        scenes.append(scene)
+        y = categories[labels]
+        targets.append(y)
+        present.append(y.max(0))
+        geometry.extend(positive_boxes)
+    rows.clear()
     if not geometry:
         raise ValueError("The training split has no non-difficult objects")
     if corrections:
@@ -100,7 +99,7 @@ def fit(paths, pool, workers):
     scene = np.vstack(scenes)
     scenes.clear()
     logging.info("Fitting on %s regions and %s images", x.shape, scene.shape)
-    with threadpool_limits(limits=workers, user_api="blas"):
+    with threadpool_limits(limits=min(workers, 12), user_api="blas"):
         local = Ridge(alpha=2., solver="cholesky", copy_X=False).fit(x, np.vstack(targets))
         del x
         context = Ridge(alpha=.25, solver="cholesky", copy_X=False)
@@ -108,6 +107,17 @@ def fit(paths, pool, workers):
     model.update(prior=shape_stats(geometry), local=local.coef_.T, intercept=local.intercept_,
                  context=context.coef_.T, bias_context=context.intercept_)
     return model
+
+
+def fit(paths, workers, held_out=0):
+    model = codebook(paths, workers)
+    rows = []
+    for i, result in enumerate(map_images(extract, paths, workers, model=model), 1):
+        rows.append(result)
+        if i % 1000 == 0:
+            logging.info("Training features %d/%d", i, len(paths))
+    partial = fit_classifiers(model.copy(), rows[held_out:], workers) if held_out else None
+    return fit_classifiers(model, rows, workers), partial
 
 
 def region_scores(field, xy, hog, weights):
@@ -120,7 +130,7 @@ def region_scores(field, xy, hog, weights):
     return result
 
 
-def discount_nested(boxes, labels, scores):
+def discount_nested(boxes, labels, scores, penalty=.55):
     # IoU can be small even when one candidate covers a part of another.
     left = np.maximum(boxes[:, None, :2], boxes[None, :, :2])
     right = np.minimum(boxes[:, None, 2:], boxes[None, :, 2:])
@@ -129,7 +139,7 @@ def discount_nested(boxes, labels, scores):
     fraction = intersection / np.minimum(areas[:, None], areas[None, :])
     same_class = labels[:, None] == labels[None, :]
     covered = np.triu(fraction * same_class, k=1).max(axis=0)
-    return scores * (1 - .55*covered)
+    return scores * (1 - penalty*covered)
 
 
 def select(boxes, xywh, scores, xy, hog, model, wh):

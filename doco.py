@@ -1,8 +1,9 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 import logging
-import multiprocessing as mp
+import os
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -13,9 +14,12 @@ from sklearn.kernel_ridge import KernelRidge
 from sklearn.preprocessing import normalize
 from threadpoolctl import threadpool_limits
 
+import calibration
+import context
 import detector
 from fisher import ImageError, read_image
 from voc import CLASSES, iou, objects, subset
+from workers import map_images
 
 
 def windows(image):
@@ -87,6 +91,8 @@ def fit(paths, pool, baseline):
 
 
 def detect(path, model):
+    if "quality" in model:
+        return calibration.detect(path, model)
     if "local" in model:
         return detector.detect(path, model)
     image = read_image(path, ignore_orientation=False)
@@ -115,17 +121,71 @@ def detect(path, model):
     return sorted(results, key=lambda r: -r["score"])[:20]
 
 
-def train(args, pool):
+def checkpoint(path, build):
+    if path.is_file():
+        logging.info("Reusing completed fit %s", path.name)
+        return load_model(path)
+    result = build()
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("wb") as stream:
+        np.savez(stream, **result)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+    return result
+
+
+def train_ranked(args, train07, train12):
+    paths = train07 + train12
+    if args.resume:
+        key = sha256()
+        for path in paths:
+            key.update(str(path.resolve()).encode())
+            key.update(str(path.stat().st_mtime_ns).encode())
+            xml = path.parent.parent / "Annotations" / path.with_suffix(".xml").name
+            key.update(str(xml.stat().st_mtime_ns).encode())
+        for source in sorted(Path(__file__).parent.glob("*.py")):
+            if not source.name.startswith("test_"):
+                key.update(source.read_bytes())
+        cache = args.run / ".cache" / key.hexdigest()[:20]
+        cache.mkdir(parents=True, exist_ok=True)
+
+    def stage(name, build):
+        return checkpoint(cache / f"{name}.npz", build) if args.resume else build()
+
+    def baseline():
+        full, partial = detector.fit(paths, args.workers, len(train07))
+        return {**full, **{"held_" + k: v for k, v in partial.items()}}
+
+    def spatial():
+        params, scores = context.fit(paths, len(train07), args.workers)
+        return dict(params, held_scores=scores)
+
+    model = stage("regions", baseline)
+    held = {k[5:]: model.pop(k) for k in list(model) if k.startswith("held_")}
+    extra = stage("context", spatial)
+    scores = extra.pop("held_scores")
+    model.update(extra)
+    rank = stage("rank", lambda: calibration.fit(train07, scores, held, args.workers))
+    model.update(rank)
+    model.update(mirror=True, threshold=.2)
+    return model
+
+
+def train(args):
     train07 = subset(args.root, 2007, "train", args.train)
     train12 = subset(args.root, 2012, "trainval", args.train)
     paths = train07 + train12
     logging.info("VOC07 train=%d VOC12 trainval=%d", len(train07), len(train12))
     start = perf_counter()
-    if args.fisher:
-        model = detector.fit(paths, pool, args.workers)
+    if args.ranked:
+        model = train_ranked(args, train07, train12)
+    elif args.fisher:
+        model, _ = detector.fit(paths, args.workers)
     else:
-        model = fit(paths, pool, args.baseline)
-    stats = dict(baseline=args.baseline, fisher=args.fisher, train=len(paths),
+        with ThreadPoolExecutor(args.workers) as pool:
+            model = fit(paths, pool, args.baseline)
+    stats = dict(baseline=args.baseline, fisher=args.fisher, resume=args.resume, train=len(paths),
                  train07=len(train07), train12=len(train12), fit_s=perf_counter()-start)
     return model, stats
 
@@ -134,13 +194,6 @@ def load_model(run):
     run = Path(run)
     with np.load(run / "model.npz" if run.is_dir() else run, allow_pickle=False) as saved:
         return dict(saved)
-
-
-def _init_worker(model, tolerant):
-    global _model, _tolerant
-    _model, _tolerant = model, tolerant
-    cv2.setNumThreads(1)
-    threadpool_limits(limits=1, user_api="blas")
 
 
 def _predict_one(path, model, tolerant):
@@ -152,17 +205,8 @@ def _predict_one(path, model, tolerant):
         raise
 
 
-def _predict(path):
-    return _predict_one(path, _model, _tolerant)
-
-
 def predict_many(paths, model, workers, tolerant=False):
-    if workers == 1:
-        for path in paths:
-            yield _predict_one(path, model, tolerant)
-        return
-    with mp.Pool(workers, initializer=_init_worker, initargs=(model, tolerant)) as pool:
-        yield from pool.imap(_predict, paths, chunksize=4)
+    yield from map_images(_predict_one, paths, workers, model=model, tolerant=tolerant)
 
 
 def main():
@@ -171,12 +215,16 @@ def main():
     method = parser.add_mutually_exclusive_group()
     method.add_argument("--baseline", action="store_true")
     method.add_argument("--fisher", action="store_true")
+    method.add_argument("--ranked", action="store_true",
+                        help="Fit a Fisher detector with spatial context and a learned box ranking")
     method.add_argument("--image", type=Path, help="Run one image with the saved model")
     method.add_argument("--replay", type=Path, help="Reuse a run's fitted model and VOC07 val split")
     parser.add_argument("--mirror", action="store_true",
                         help="Average Fisher scores on original and horizontally flipped regions")
+    parser.add_argument("--resume", action="store_true",
+                        help="Save and reuse completed --ranked fitting stages in this run directory")
     parser.add_argument("--limit", type=int, default=20, help="Maximum detections for a single image")
-    parser.add_argument("--min-score", type=float, default=0., help="Score cutoff for a single image")
+    parser.add_argument("--min-score", type=float, help="Score cutoff for a single image")
     parser.add_argument("--root", default="data/VOCdevkit")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--full-dev", action="store_true",
@@ -186,6 +234,10 @@ def main():
     args = parser.parse_args()
     if min(args.workers, args.train, args.val, args.limit) < 1:
         parser.error("workers, limit and sample counts must be positive")
+    if args.resume and not args.ranked:
+        parser.error("--resume requires --ranked")
+    if args.ranked:
+        args.fisher = True
     if args.full_dev:
         if args.baseline or args.image or args.replay:
             parser.error("--full-dev requires the memory-efficient Fisher detector")
@@ -201,7 +253,8 @@ def main():
                 parser.error("--mirror needs a Fisher model")
             model["mirror"] = True
         rows = detect(args.image, model)
-        results = [row for row in rows if row["score"] >= args.min_score]
+        threshold = model.get("threshold", 0.) if args.min_score is None else args.min_score
+        results = [row for row in rows if row["score"] >= threshold]
         output = logging.getLogger("predictions")
         output.propagate = False
         output.addHandler(logging.StreamHandler(sys.stdout))
@@ -214,13 +267,13 @@ def main():
         args.val = stats["val"]
         stats["reused_from"] = str(args.replay)
     else:
-        with ThreadPoolExecutor(args.workers) as pool:
-            model, stats = train(args, pool)
+        model, stats = train(args)
     if args.mirror:
         if "local" not in model:
             parser.error("--mirror needs a Fisher model")
         model["mirror"] = True
     stats["mirror"] = bool(model.get("mirror", False))
+    stats["ranked"] = "quality" in model
     val = subset(args.root, 2007, "val", args.val)
     np.savez(args.run / "model.npz", **model)
     logging.info("Scoring %d VOC07 val images", len(val))

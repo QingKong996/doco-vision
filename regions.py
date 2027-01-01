@@ -63,12 +63,12 @@ def proposals(image):
     return boxes[(boxes[:, 0] < boxes[:, 2]) & (boxes[:, 1] < boxes[:, 3])]
 
 
-def gradient_map(image):
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+def gradient_map(image, *, signed=False):
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1)
     mag, angle = cv2.cartToPolar(gx, gy)
-    angle *= 8 / np.pi
+    angle *= (4 if signed else 8) / np.pi
     index = angle.astype(np.int32)
     fraction = angle - index
     bins = np.zeros((mag.size, 8), dtype=np.float32)
