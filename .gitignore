@@ -1,0 +1,8 @@
+.venv/
+.tools/
+.cache/
+__pycache__/
+data/
+runs/
+VOCdevkit/
+*.tar
